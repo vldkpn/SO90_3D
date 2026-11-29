@@ -45,6 +45,16 @@ import { t, formatPlaceText } from './i18n.js';
 
 // Смещение опор арок синхронизировано с модулями рендера (ARCH_TOWER_OFFSET_NORM)
 const ARCH_PILLAR_HITBOX_OFFSET = 1.28;
+// Предел выезда на тротуар в городском кольцевом режиме (строго до линии фасадов 3D-домов 1-го слоя)
+const CITY_MAX_LATERAL_X = 2.02;
+
+// Точный интеграл curveScroll за полный оборот 360° в кольцевом режиме (для бесшовного параллакса неба и горизонта)
+const CIRCUIT_FULL_TURN_SCROLL = (Math.PI * 2 * SEGMENT_LENGTH) / 65;
+
+const reducedMotionQuery =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null;
 
 // Константная таблица ширин хитбоксов придорожных спрайтов (без аллокаций на кадр)
 const SPRITE_HITBOX_WIDTHS = Object.freeze({
@@ -113,6 +123,27 @@ const _segIndicesToCheck = [];
  */
 function expSmoothing(rate, dt) {
   return 1 - Math.exp(-rate * dt);
+}
+
+function getMotionShakeScale() {
+  return reducedMotionQuery && reducedMotionQuery.matches ? 0.25 : 1.0;
+}
+
+/**
+ * Согласованное обновление углового параллакса неба (звёзды + солнце), гор и дальнего города.
+ * Все слои движутся строго в одном направлении по глубине и без накопления дрейфа за круг.
+ */
+function advanceParallaxOffsets(curveScroll) {
+  if (state.gameMode === 'circuit') {
+    state.skyOffset = MathUtil.wrap(state.skyOffset + curveScroll * (2 / CIRCUIT_FULL_TURN_SCROLL), 2);
+    // Сверхмедленный параллакс далёкого горизонта и ближнего яруса ночного города в кольцевом режиме
+    state.hillOffset = MathUtil.wrap(state.hillOffset + curveScroll * (0.45 / CIRCUIT_FULL_TURN_SCROLL), 1);
+    state.cityOffset = MathUtil.wrap(state.cityOffset + curveScroll * (0.85 / CIRCUIT_FULL_TURN_SCROLL), 1);
+  } else {
+    state.skyOffset = MathUtil.wrap(state.skyOffset + curveScroll * 0.065, 2);
+    state.hillOffset = MathUtil.wrap(state.hillOffset + curveScroll * 0.15, 1);
+    state.cityOffset = MathUtil.wrap(state.cityOffset + curveScroll * 0.19, 1);
+  }
 }
 
 /**
@@ -416,7 +447,8 @@ function updateCameraDynamics(dt) {
   const smoothCurve = (state.gameState === STATE.PLAYING && state.segments.length > 0)
     ? sampleTrackCurve(lookZ)
     : 0;
-  const targetRoll = MathUtil.clamp(-smoothCurve * forwardRatio * 0.0042, -0.022, 0.022);
+  const rollScale = reducedMotionQuery && reducedMotionQuery.matches ? 0.35 : 1.0;
+  const targetRoll = MathUtil.clamp(-smoothCurve * forwardRatio * 0.0042 * rollScale, -0.022, 0.022);
   state.cameraRoll = MathUtil.lerp(state.cameraRoll, targetRoll, expSmoothing(6.0, dt));
   if (Math.abs(state.cameraRoll) < 1e-6 && Math.abs(targetRoll) < 1e-6) {
     state.cameraRoll = 0;
@@ -431,6 +463,7 @@ export function updateSimulation(dt) {
 
   // Нормированный коэффициент частоты кадров (1.0 при 60 FPS) для независимости частиц от Гц экрана
   const step60 = dt * 60;
+  const shakeScale = getMotionShakeScale();
   state.animClockMs += dt * 1000;
 
   state.bannerTimer = Math.max(0, state.bannerTimer - dt);
@@ -447,6 +480,7 @@ export function updateSimulation(dt) {
   const input = state.input;
   const segments = state.segments;
   const trackLength = state.trackLength;
+  const maxLateralX = state.gameMode === 'circuit' ? CITY_MAX_LATERAL_X : PLAYER_MAX_LATERAL_X;
 
   // Демонстрационный автопилот на стартовом экране (или сцена аварии при поломке)
   if (state.gameState !== STATE.PLAYING) {
@@ -498,10 +532,7 @@ export function updateSimulation(dt) {
     }
     if (segments.length > 0) {
       const demoCurve = sampleTrackCurve(state.position + PLAYER_Z + PLAYER_CENTER_OFFSET_Z);
-      const demoCurveScroll = demoCurve * demoSpeedRatio * dt;
-      state.skyOffset = MathUtil.wrap(state.skyOffset + demoCurveScroll * 0.08, 2);
-      state.hillOffset = MathUtil.wrap(state.hillOffset + demoCurveScroll * 0.22, 1);
-      state.cityOffset = MathUtil.wrap(state.cityOffset + demoCurveScroll * 0.44, 1);
+      advanceParallaxOffsets(demoCurve * demoSpeedRatio * dt);
     }
     maintainTrafficDensity();
     updateTrafficOnly(dt, false);
@@ -726,11 +757,12 @@ export function updateSimulation(dt) {
       );
     }
     if (Math.abs(state.speed) > 40 && Math.random() < 0.65 * step60) {
+      const dustColor = state.gameMode === 'circuit' ? '#8f87a6' : '#c98a5b';
       spawnParticles(
         anchors.rearCenterX + (Math.random() - 0.5) * anchors.carW * 0.75,
         anchors.rearGroundY - 4,
         2,
-        '#c98a5b',
+        dustColor,
         130,
         75,
         RANGE_OFFROAD_DUST_SIZE,
@@ -843,7 +875,7 @@ export function updateSimulation(dt) {
         }
         state.speed *= Math.exp(-GUARDRAIL_SPEED_DECAY_RATE * dt);
         const scrapeIntensity = MathUtil.clamp(Math.abs(state.speed) / (MAX_SPEED * 0.5), 0, 1);
-        state.impactShake = Math.max(state.impactShake, 0.16 * scrapeIntensity);
+        state.impactShake = Math.max(state.impactShake, 0.16 * scrapeIntensity * shakeScale);
         if (Math.abs(state.speed) > 35) {
           if (Math.random() < Math.min(1, 0.9 * step60)) {
             spawnParticles(
@@ -866,7 +898,37 @@ export function updateSimulation(dt) {
     }
   }
 
-  state.playerX = MathUtil.clamp(state.playerX, -PLAYER_MAX_LATERAL_X, PLAYER_MAX_LATERAL_X);
+  // В городском кольце край тротуара ограничен сплошной линией фасадов зданий с тактильным скрежетом и искрами
+  if (state.gameMode === 'circuit' && Math.abs(state.playerX) > maxLateralX) {
+    const wallSide = state.playerX > 0 ? 1 : -1;
+    state.playerX = wallSide * maxLateralX;
+    if (wallSide * state.playerVX > 0) {
+      state.playerVX = -wallSide * Math.abs(state.playerVX) * 0.30;
+    }
+    state.speed *= Math.exp(-GUARDRAIL_SPEED_DECAY_RATE * 0.75 * dt);
+    if (Math.abs(state.speed) > 40) {
+      const scrapeIntensity = MathUtil.clamp(Math.abs(state.speed) / (MAX_SPEED * 0.55), 0, 1);
+      state.impactShake = Math.max(state.impactShake, 0.14 * scrapeIntensity * shakeScale);
+      if (Math.random() < Math.min(1, 0.75 * step60)) {
+        spawnParticles(
+          anchors.rearCenterX + wallSide * anchors.carW * 0.48,
+          anchors.rearCenterY,
+          2,
+          '#ffbe0b',
+          95,
+          65,
+          RANGE_RAIL_SPARK_SIZE,
+          RANGE_RAIL_SPARK_LIFE
+        );
+      }
+      if (state.guardrailSoundCooldown <= 0) {
+        state.guardrailSoundCooldown = 0.16;
+        audio.playGuardrailScrape();
+      }
+    }
+  } else {
+    state.playerX = MathUtil.clamp(state.playerX, -maxLateralX, maxLateralX);
+  }
 
   const steerVisualScale = state.speed < 0 ? 0.4 : 1.0;
   const targetSteerVisual = Math.abs(state.speed) > 15 ? steerDir * steerVisualScale : 0;
@@ -937,11 +999,7 @@ export function updateSimulation(dt) {
 
   if (segments.length > 0 && state.speed !== 0) {
     const signedSpeedRatio = state.speed / MAX_SPEED;
-    const curveScroll = midStepCurve * signedSpeedRatio * dt;
-    // Период 2 для skyOffset обеспечивает бесшовный цикл и для солнца (период 1), и для звёзд (0.5x -> период 2)
-    state.skyOffset = MathUtil.wrap(state.skyOffset + curveScroll * 0.08, 2);
-    state.hillOffset = MathUtil.wrap(state.hillOffset + curveScroll * 0.22, 1);
-    state.cityOffset = MathUtil.wrap(state.cityOffset + curveScroll * 0.44, 1);
+    advanceParallaxOffsets(midStepCurve * signedSpeedRatio * dt);
   }
 
   const currentKmh = Math.round((Math.abs(state.speed) / MAX_SPEED) * BASE_MAX_KMH);
@@ -1043,7 +1101,7 @@ export function updateSimulation(dt) {
               } else {
                 // Чистое боковое касание бортами: точный вынос к границе касания (0.904 вместо 0.92) без скачка
                 const minSepX = combinedHalfW * 0.904;
-                state.playerX = MathUtil.clamp(carNormX + pushSign * minSepX, -PLAYER_MAX_LATERAL_X, PLAYER_MAX_LATERAL_X);
+                state.playerX = MathUtil.clamp(carNormX + pushSign * minSepX, -maxLateralX, maxLateralX);
                 if (state.speed < 0) {
                   state.playerVX = 0;
                   state.speed *= 0.75;
@@ -1054,7 +1112,7 @@ export function updateSimulation(dt) {
                 const isLongitudinal = isRivalFrontBump || isRearContact;
                 const activeScale = isLongitudinal ? longBounceScale : sideBounceScale;
                 car.hitCooldown = 0.35;
-                state.impactShake = Math.max(state.impactShake, 0.65 * MathUtil.clamp(activeScale, 0.12, 1.0));
+                state.impactShake = Math.max(state.impactShake, 0.65 * MathUtil.clamp(activeScale, 0.12, 1.0) * shakeScale);
                 audio.playCrash(MathUtil.clamp(0.65 * Math.max(0.25, activeScale), 0.18, 0.85));
 
                 if (isRivalFrontBump) {
@@ -1135,7 +1193,7 @@ export function updateSimulation(dt) {
             } else {
               // Боковое притирание: точный вынос на границу 0.904 и отсутствие бокового броска при заднем ходе
               const minSepX = combinedHalfW * 0.904;
-              state.playerX = MathUtil.clamp(carNormX + pushSign * minSepX, -PLAYER_MAX_LATERAL_X, PLAYER_MAX_LATERAL_X);
+              state.playerX = MathUtil.clamp(carNormX + pushSign * minSepX, -maxLateralX, maxLateralX);
               if (state.speed < 0) {
                 state.playerVX = 0;
                 state.speed *= 0.75;
@@ -1148,7 +1206,7 @@ export function updateSimulation(dt) {
               const isLongitudinal = isHeadOn || isRearEnd || isRearContact;
               const activeScale = isLongitudinal ? longBounceScale : sideBounceScale;
               car.hitCooldown = 1.5;
-              state.impactShake = Math.max(state.impactShake, MathUtil.clamp(activeScale, 0.14, 1.0));
+              state.impactShake = Math.max(state.impactShake, MathUtil.clamp(activeScale, 0.14, 1.0) * shakeScale);
 
               if (isHeadOn) {
                 audio.playCrash(MathUtil.clamp(1.35 * Math.max(0.3, longBounceScale), 0.35, 1.35));
@@ -1374,6 +1432,8 @@ export function updateSimulation(dt) {
 
       for (let i = 0; i < seg.sprites.length; i++) {
         const sp = seg.sprites[i];
+        // Фасады 1-го 3D-слоя ограничиваются непрерывной границей CITY_MAX_LATERAL_X, а 2-й слой декоративный
+        if (sp.type === 'city_building_3d' || sp.type === 'city_building_bg') continue;
         let collidedOffset = null;
         let collidedWidth = 0;
 
@@ -1422,7 +1482,7 @@ export function updateSimulation(dt) {
             } else {
               // Боковое касание опоры при рулении задним ходом: минимальное удержание на кромке без скачка
               const minSep = halfSpanX + 0.003;
-              state.playerX = MathUtil.clamp(collidedOffset + pushSign * minSep, -PLAYER_MAX_LATERAL_X, PLAYER_MAX_LATERAL_X);
+              state.playerX = MathUtil.clamp(collidedOffset + pushSign * minSep, -maxLateralX, maxLateralX);
               state.playerVX = 0;
               state.speed *= 0.70;
             }
@@ -1434,7 +1494,7 @@ export function updateSimulation(dt) {
             if (state.spriteHitCooldown <= 0 && hasReverseImpact) {
               const revBounce = MathUtil.clamp(impactAbsSpeed / (MAX_SPEED * 0.25), 0.14, 0.45);
               state.spriteHitCooldown = 0.45;
-              state.impactShake = Math.max(state.impactShake, 0.38 * revBounce);
+              state.impactShake = Math.max(state.impactShake, 0.38 * revBounce * shakeScale);
               audio.playCrash(MathUtil.clamp(0.45 * revBounce + 0.12, 0.18, 0.48));
 
               const sparkCount = Math.max(3, Math.round(7 * revBounce));
@@ -1463,11 +1523,11 @@ export function updateSimulation(dt) {
 
           const obsBounce = MathUtil.clamp(Math.abs(state.speed) / (MAX_SPEED * 0.55), 0, 1.15);
           state.spriteHitCooldown = 0.45;
-          state.impactShake = Math.max(state.impactShake, 0.95 * MathUtil.clamp(obsBounce, 0.14, 1.0));
+          state.impactShake = Math.max(state.impactShake, 0.95 * MathUtil.clamp(obsBounce, 0.14, 1.0) * shakeScale);
           audio.playCrash(MathUtil.clamp(1.0 * Math.max(0.25, obsBounce), 0.20, 1.05));
 
           const minSep = halfSpanX + 0.012;
-          state.playerX = MathUtil.clamp(collidedOffset + pushSign * minSep, -PLAYER_MAX_LATERAL_X, PLAYER_MAX_LATERAL_X);
+          state.playerX = MathUtil.clamp(collidedOffset + pushSign * minSep, -maxLateralX, maxLateralX);
           state.playerVX = pushSign * 1.1 * obsBounce;
 
           const sparkCount = Math.round(14 * MathUtil.clamp(obsBounce, 0, 1));

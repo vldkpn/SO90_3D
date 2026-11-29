@@ -165,11 +165,28 @@ export const GAME_CONFIG = deepFreeze({
     tireSmokeMinKmh: 50           // Минимальная скорость для появления клубов дыма из-под шин (км/ч)
   },
 
+  // Параметры визуального апгрейда Synthwave и авто-адаптации качества под мобильные GPU
+  synthwave: {
+    neonGridSegments: 70,         // Максимальная дальность перспективной неоновой сетки на обочине (в сегментах)
+    neonGridRowStep: 4,           // Шаг поперечных делений неоновой сетки на обочине (каждый 4-й сегмент)
+    wetStreakMaxDistRatio: 0.35,  // Максимальная дальность вертикальных шлейфов света на мокром асфальте (доля от drawDistance)
+    wetStreakMinCarWidthPx: 14,   // Минимальная экранная ширина авто (px) для отрисовки отражений оптики на полотне
+    bodyLightSweepRangeZ: 920,    // Дистанция захвата фонарей и арок для бегущего светового блика по кузову игрока (мир. ед.)
+    speedLinesMinKmh: 275,        // Порог скорости для появления периферийных неоновых штрихов воздуха (км/ч)
+    speedLinesCount: 8,           // Базовое количество периферийных штрихов на максимальной скорости
+    lensFlareGhostCount: 3,       // Количество шестиугольных бликов объектива на оси закатного солнца
+    autoScaleLowFps: 48,          // Порог FPS, ниже которого микро-скейлер уменьшает дальность бликов и сетки
+    autoScaleHighFps: 57,         // Порог FPS для плавного возврата максимальной детализации эффектов
+    autoScaleHoldSec: 1.5,        // Время удержания низкого FPS до срабатывания авто-скейлера (сек)
+    autoScaleMinQuality: 0.45     // Нижний предел коэффициента детализации спецэффектов на слабых устройствах
+  },
+
   // Настройки графики и звука по умолчанию (переопределяются сохранением игрока из localStorage)
   settings: {
     language: 'ru',               // Язык интерфейса и HUD: 'ru' (Русский) | 'en' (English)
     particlesEnabled: true,       // Отрисовка дыма, пыли обочины и искр
     lightStyle: 'hard',           // Стиль света и теней: 'hard' (чёткий ретро-стиль) | 'soft' (мягкие градиенты и ореолы)
+    roadSurface: 'wet',           // Покрытие трассы: 'dry' (классическое сухое) | 'wet' (мокрый неон с отражениями и бликами)
     soundEnabled: true,           // Глобальное включение процедурного звука Web Audio API
     showFps: false                // Отображение диагностического счётчика кадров в секунду
   },
@@ -197,7 +214,7 @@ export const STATE = Object.freeze({
 export const LOGICAL_HEIGHT = GAME_CONFIG.screen.logicalHeight;
 export const PROJ_HALF_WIDTH = LOGICAL_HEIGHT * GAME_CONFIG.screen.aspectRatio * 0.5;
 
-// Быстрые алиасы геометрии трассы и камеры для горячих циклов рендера и физики
+// Быстрые алиасы геометрии трассы, камеры и Synthwave-пакета для горячих циклов рендера и физики
 export const ROAD_WIDTH = GAME_CONFIG.road.width;
 export const SEGMENT_LENGTH = GAME_CONFIG.road.segmentLength;
 export const RUMBLE_LENGTH = GAME_CONFIG.road.rumbleLength;
@@ -206,14 +223,15 @@ export const CAMERA_HEIGHT = GAME_CONFIG.screen.cameraHeight;
 export const DRAW_DISTANCE = GAME_CONFIG.screen.drawDistance;
 export const FOG_DENSITY = GAME_CONFIG.screen.fogDensity;
 export const CHECKPOINT_INTERVAL = GAME_CONFIG.road.checkpointInterval;
+export const SYNTHWAVE_CONFIG = GAME_CONFIG.synthwave;
 
 // Продольные габариты игрока и дистанции реакций ИИ / света фар по оси Z (в мировых единицах)
-export const PLAYER_LEN_Z = SEGMENT_LENGTH * 1.325;         // Полная длина кузова игрока (265 мир. ед.)
+export const PLAYER_LEN_Z = SEGMENT_LENGTH * 1.325;           // Полная длина кузова игрока (265 мир. ед.)
 export const PLAYER_CENTER_OFFSET_Z = SEGMENT_LENGTH * 0.325; // Смещение центра массы игрока вперёд от базовой точки PLAYER_Z
-export const TRAFFIC_SCAN_DIST_Z = SEGMENT_LENGTH * 9.75;   // Дальность обзора впереди идущих помех для ИИ трафика
-export const HEADLIGHT_BEAM_DIST_Z = SEGMENT_LENGTH * 21.0; // Длина светового конуса фар игрока на полотне
-export const ONCOMING_DETECT_DIST_Z = SEGMENT_LENGTH * 21.0; // Дистанция, с которой встречка замечает игрока на своей полосе и моргает дальним
-export const ONCOMING_HORN_DIST_Z = SEGMENT_LENGTH * 17.0;  // Дистанция подачи звукового сигнала встречным автомобилем
+export const TRAFFIC_SCAN_DIST_Z = SEGMENT_LENGTH * 9.75;     // Дальность обзора впереди идущих помех для ИИ трафика
+export const HEADLIGHT_BEAM_DIST_Z = SEGMENT_LENGTH * 21.0;   // Длина светового конуса фар игрока на полотне
+export const ONCOMING_DETECT_DIST_Z = SEGMENT_LENGTH * 21.0;  // Дистанция, с которой встречка замечает игрока на своей полосе и моргает дальним
+export const ONCOMING_HORN_DIST_Z = SEGMENT_LENGTH * 17.0;    // Дистанция подачи звукового сигнала встречным автомобилем
 
 // Эталонный физический масштаб перевода км/ч в мировые единицы в секунду:
 // при 320 км/ч (88.89 м/с) машина проходит 65 сегментов по 200 ед. (13 000 ед./с) => 1 м = 146.25 мир. ед.

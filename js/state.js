@@ -18,8 +18,11 @@ import { MathUtil } from './utils.js';
 // Верхний предел активных частиц (исключает просадки FPS при интенсивном дыме и искрах)
 const MAX_PARTICLES = 260;
 
+// Запас за краем экрана для плавного ухода/выхода светила и звёзд по единой угловой шкале
+export const SUN_HORIZON_MARGIN_PX = 190;
+
 export function queryTouchDevice() {
-  return window.matchMedia('(pointer: coarse), (hover: none), (max-width: 900px)').matches;
+  return window.matchMedia('(pointer: coarse), (hover: none)').matches;
 }
 
 /**
@@ -37,6 +40,9 @@ export function getActiveAspectRatio() {
     : GAME_CONFIG.screen.aspectRatio;
 }
 
+/**
+ * Создаёт мономорфный набор экранных якорей 3D-модели машины игрока (для привязки дыма, искр и выхлопа)
+ */
 function createPlayerScreenAnchors(logicalWidth) {
   const cx = logicalWidth * 0.5;
   const centerY = LOGICAL_HEIGHT - GAME_CONFIG.playerVisuals.carCenterBottomOffsetPx;
@@ -47,7 +53,9 @@ function createPlayerScreenAnchors(logicalWidth) {
     rearGroundY: tireY + 2,
     centerX: cx,
     centerY: centerY,
+    hoodX: cx,
     hoodY: centerY - 16,
+    hoodW: 98,
     carW: 120,
     carH: 66,
     leftWheelX: cx - 45,
@@ -122,8 +130,9 @@ function createInitialRunState() {
     leftDamage: 0,
     rightDamage: 0,
     rearDamage: 0,
-    // Зафиксированная сторона повреждения спойлера (0 — целый, -1 — левая, 1 — правая)
+    // Зафиксированная сторона и стадия разрушения спойлера (0 — целый, 1 — погнут, 2 — 1 половина, 3 — оторван)
     spoilerDamageSide: 0,
+    spoilerStage: 0,
     engineMisfireTimer: 0,
     engineMisfireCooldown: 0,
     engineHeat: 0,
@@ -166,12 +175,19 @@ export const state = {
   difficulty: GAME_CONFIG.gameplay.defaultDifficulty,
   animClockMs: 0,
   frameCounter: 0,
-  fpsValue: 0,
-  // Пользовательские настройки (язык, графика и звук)
+  fpsValue: 60,
+
+  // Автоматический микро-скейлер детализации Synthwave-спецэффектов для слабых мобильных GPU
+  fxQualityScale: 1.0,
+  lowFpsDuration: 0,
+  highFpsDuration: 0,
+
+  // Пользовательские настройки (язык, графика, покрытие трассы и звук)
   settings: {
     language: GAME_CONFIG.settings.language,
     particlesEnabled: GAME_CONFIG.settings.particlesEnabled,
     lightStyle: GAME_CONFIG.settings.lightStyle,
+    roadSurface: GAME_CONFIG.settings.roadSurface,
     soundEnabled: GAME_CONFIG.settings.soundEnabled,
     showFps: GAME_CONFIG.settings.showFps
   },
@@ -268,6 +284,9 @@ export function loadSettings() {
     if (parsed.lightStyle === 'hard' || parsed.lightStyle === 'soft') {
       state.settings.lightStyle = parsed.lightStyle;
     }
+    if (parsed.roadSurface === 'dry' || parsed.roadSurface === 'wet') {
+      state.settings.roadSurface = parsed.roadSurface;
+    }
     if (typeof parsed.soundEnabled === 'boolean') {
       state.settings.soundEnabled = parsed.soundEnabled;
     }
@@ -283,6 +302,22 @@ export function saveSettings() {
   } catch (e) {}
 }
 
+/**
+ * Быстрая проверка активности режима мокрого неонового покрытия трассы
+ */
+export function isWetRoadActive() {
+  return state.settings.roadSurface === 'wet';
+}
+
+/**
+ * Сбрасывает состояние автоматического скейлера спецэффектов к полному качеству (1.0)
+ */
+export function resetFxQualityScaler() {
+  state.fxQualityScale = 1.0;
+  state.lowFpsDuration = 0;
+  state.highFpsDuration = 0;
+}
+
 export function isOncomingBonusActive() {
   if (state.gameMode !== 'oncoming') return false;
   if (state.playerX >= -0.06 || Math.abs(state.playerX) > OFF_ROAD_THRESHOLD_X) return false;
@@ -292,8 +327,15 @@ export function isOncomingBonusActive() {
   return currentMaxSpeed > 0 && state.speed > currentMaxSpeed * 0.45;
 }
 
+/**
+ * Экранная X-координата закатного солнца, жёстко синхронизированная со звёздным небом (skyOffset * 0.5).
+ * Движется строго монотонно в направлении параллакса без разворота на длинных дугах.
+ */
 export function getSunX() {
-  return state.logicalWidth * 0.5 - Math.sin(state.skyOffset * Math.PI * 2) * 160;
+  const span = state.logicalWidth + SUN_HORIZON_MARGIN_PX * 2;
+  const baseFrac = (state.logicalWidth * 0.42 + SUN_HORIZON_MARGIN_PX) / span;
+  const frac = MathUtil.wrap(baseFrac - state.skyOffset * 0.5, 1);
+  return -SUN_HORIZON_MARGIN_PX + frac * span;
 }
 
 export function getPlayerWorldZ() {
@@ -367,7 +409,8 @@ export function spawnParticles(
       maxLife: life,
       color: color,
       gravity: gravity,
-      expandRate: expandRate
+      expandRate: expandRate,
+      isHood: false
     });
   }
 }

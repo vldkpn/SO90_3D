@@ -24,41 +24,169 @@ const UI_FONT = "'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif";
 // Порог подсветки крутого поворота на миникарте (синхронизирован с js/track.js)
 const SHARP_CURVE_THRESHOLD = 5.8;
 
+// Количество дискретных наклонных сегментов в аркадной шкале скорости
+const SPEEDO_SEGMENTS = 22;
+// Верхний предел кэша хромированных градиентов с плавным FIFO-вытеснением
+const MAX_CHROME_GRADIENTS = 32;
+
+const reducedMotionQuery =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null;
+
 let minimapCacheCanvas = null;
 
 // Переиспользуемый объект позы на миникарте (0 аллокаций за кадр)
 const _mapPose = { mapX: 0, mapY: 0, mapHeading: 0 };
 
-// Кэш линейного градиента шкалы скорости (пересоздаётся только при смене ширины экрана)
-let cachedSpeedGrad = null;
-let cachedSpeedGradX = -1;
-let cachedSpeedGradW = -1;
+// Кэш хромированных градиентов для крупных цифр HUD (создаётся 1 раз на размер и тему)
+let chromeGradCtx = null;
+const chromeGradCache = new Map();
 
-// Кэш привязки счётчика FPS к реальным CSS-габаритам кнопки звука на ПК
+// Предрасчитанная палитра сегментов спидометра (циан -> янтарь -> неоновый розовый)
+const SPEEDO_SEG_COLORS = Object.freeze(
+  Array.from({ length: SPEEDO_SEGMENTS }, (_, i) => {
+    const ratio = i / Math.max(1, SPEEDO_SEGMENTS - 1);
+    if (ratio < 0.56) return '#00f0ff';
+    if (ratio < 0.82) return '#ffbe0b';
+    return '#ff2a85';
+  })
+);
+
+// Кэш привязки счётчика FPS к реальным CSS-габаритам холста и кнопки звука на ПК
 let desktopMuteBtnEl = null;
 let cachedFpsLayoutKey = '';
 let cachedDesktopFpsRightPad = 10;
 let cachedDesktopFpsY = 30;
 
 /**
- * Общий хелпер отрисовки скруглённой HUD-карточки с заливкой и рамкой
+ * Построение контура прямоугольника со срезанными под 45° углами (chamfered arcade panel)
  */
-function drawHudCard(ctx, x, y, w, h, radius, fillColor, strokeColor = null, lineWidth = 1.5) {
+function traceChamferRect(ctx, x, y, w, h, cut) {
+  const c = Math.max(0, Math.min(cut, w * 0.42, h * 0.42));
   ctx.beginPath();
-  ctx.roundRect(x, y, w, h, radius);
+  ctx.moveTo(x + c, y);
+  ctx.lineTo(x + w - c, y);
+  ctx.lineTo(x + w, y + c);
+  ctx.lineTo(x + w, y + h - c);
+  ctx.lineTo(x + w - c, y + h);
+  ctx.lineTo(x + c, y + h);
+  ctx.lineTo(x, y + h - c);
+  ctx.lineTo(x, y + c);
+  ctx.closePath();
+}
+
+/**
+ * Общий хелпер отрисовки аркадной HUD-плашки со срезанными углами и двойной тонкой неоновой обводкой
+ */
+function drawHudCard(ctx, x, y, w, h, chamfer, fillColor, strokeColor = null, lineWidth = 1.5) {
+  const c = Math.max(2, Math.min(chamfer, w * 0.36, h * 0.36));
+
+  traceChamferRect(ctx, x, y, w, h, c);
   if (fillColor) {
     ctx.fillStyle = fillColor;
     ctx.fill();
   }
+
   if (strokeColor) {
     ctx.strokeStyle = strokeColor;
     ctx.lineWidth = lineWidth;
     ctx.stroke();
+
+    // Вторая тонкая внутренняя неоновая рамка для крупных панелей (стиль аркадного автомата 1990 года)
+    if (w >= 54 && h >= 28) {
+      const inset = 3;
+      traceChamferRect(ctx, x + inset, y + inset, w - inset * 2, h - inset * 2, Math.max(1.5, c - 2));
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.lineWidth = 0.85;
+      ctx.stroke();
+    }
   }
 }
 
 /**
- * Общий хелпер шкалы температуры и перегрева двигателя (для режима «Нормально»)
+ * Рисует наклонный параллелограмм-сегмент (используется в спидометре, прочности и шкале перегрева)
+ */
+function fillSlantedBlock(ctx, x, y, w, h, skewPx, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x + skewPx, y);
+  ctx.lineTo(x + w + skewPx, y);
+  ctx.lineTo(x + w, y + h);
+  ctx.lineTo(x, y + h);
+  ctx.closePath();
+  ctx.fill();
+}
+
+/**
+ * Кэшированный двухцветный хромированный градиент в локальных координатах текста (базовая линия y = 0)
+ */
+function getChromeTextGradient(ctx, fontPx, theme) {
+  if (chromeGradCtx !== ctx) {
+    chromeGradCache.clear();
+    chromeGradCtx = ctx;
+  }
+
+  const key = `${theme}_${fontPx}`;
+  const cached = chromeGradCache.get(key);
+  if (cached) return cached;
+
+  const topY = -fontPx * 0.78;
+  const botY = fontPx * 0.06;
+  const grad = ctx.createLinearGradient(0, topY, 0, botY);
+
+  if (theme === 'chrome') {
+    grad.addColorStop(0.00, '#ffffff');
+    grad.addColorStop(0.38, '#80f4ff');
+    grad.addColorStop(0.72, '#ff5ca8');
+    grad.addColorStop(1.00, '#ffbe0b');
+  } else if (theme === 'gold') {
+    grad.addColorStop(0.00, '#ffffff');
+    grad.addColorStop(0.40, '#fff3b0');
+    grad.addColorStop(0.76, '#ffbe0b');
+    grad.addColorStop(1.00, '#ff5c00');
+  } else if (theme === 'green') {
+    grad.addColorStop(0.00, '#ffffff');
+    grad.addColorStop(0.42, '#b9ff9e');
+    grad.addColorStop(1.00, '#39ff14');
+  } else if (theme === 'reverse') {
+    grad.addColorStop(0.00, '#ffffff');
+    grad.addColorStop(0.55, '#d6f8ff');
+    grad.addColorStop(1.00, '#90e0ef');
+  } else {
+    grad.addColorStop(0.00, '#ffffff');
+    grad.addColorStop(0.48, '#b8f8ff');
+    grad.addColorStop(1.00, '#00e5ff');
+  }
+
+  if (chromeGradCache.size >= MAX_CHROME_GRADIENTS) {
+    chromeGradCache.delete(chromeGradCache.keys().next().value);
+  }
+  chromeGradCache.set(key, grad);
+  return grad;
+}
+
+/**
+ * Отрисовка крупных аркадных цифр с матричным наклоном (-0.14) и хромированной заливкой
+ */
+function drawChromeSkewText(ctx, text, x, y, fontPx, align = 'left', theme = 'chrome') {
+  ctx.save();
+  ctx.transform(1, 0, -0.14, 1, x, y);
+  ctx.font = `900 ${fontPx}px ${UI_FONT}`;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'alphabetic';
+
+  // Контрастная ретро-тень для мгновенной читаемости на фоне неоновой дороги
+  ctx.fillStyle = '#18032e';
+  ctx.fillText(text, 2.2, 2.4);
+
+  ctx.fillStyle = getChromeTextGradient(ctx, fontPx, theme);
+  ctx.fillText(text, 0, 0);
+  ctx.restore();
+}
+
+/**
+ * Общий хелпер сегментированной шкалы температуры и перегрева двигателя (для режима «Нормально»)
  */
 function drawEngineHeatMeter(ctx, x, textY, barY, width) {
   ctx.fillStyle = state.isOverheated ? '#ff2a85' : '#00f0ff';
@@ -70,14 +198,23 @@ function drawEngineHeatMeter(ctx, x, textY, barY, width) {
     textY
   );
 
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.15)';
-  ctx.fillRect(x, barY, width, 7);
+  const segCount = 14;
+  const gap = 2.2;
+  const skew = 2.2;
+  const segW = (width - skew - gap * (segCount - 1)) / segCount;
+  const heatRatio = MathUtil.clamp(state.engineHeat / 100, 0, 1);
+  const litSegs = Math.round(heatRatio * segCount);
 
-  const heatColor = state.isOverheated
-    ? '#ff2a85'
-    : (state.engineHeat > 75 ? '#ffbe0b' : '#00f0ff');
-  ctx.fillStyle = heatColor;
-  ctx.fillRect(x, barY, width * MathUtil.clamp(state.engineHeat / 100, 0, 1), 7);
+  for (let i = 0; i < segCount; i++) {
+    const sx = x + i * (segW + gap);
+    let col = 'rgba(255, 255, 255, 0.13)';
+    if (i < litSegs) {
+      if (state.isOverheated || i >= segCount - 3) col = '#ff2a85';
+      else if (i >= segCount - 6) col = '#ffbe0b';
+      else col = '#00f0ff';
+    }
+    fillSlantedBlock(ctx, sx, barY, segW, 7, skew, col);
+  }
 }
 
 /**
@@ -177,10 +314,10 @@ function buildCircuitMinimapCache(boxSize, isCompact) {
   mctx.clearRect(0, 0, boxSize, boxSize);
 
   // Отступ 1px по периметру предотвращает обрезку внешней половины обводки границами offscreen-канваса
-  drawHudCard(mctx, 1, 1, boxSize - 2, boxSize - 2, 11, 'rgba(13, 2, 33, 0.80)', 'rgba(57, 255, 20, 0.55)', 1.5);
+  drawHudCard(mctx, 1, 1, boxSize - 2, boxSize - 2, 10, 'rgba(13, 2, 33, 0.82)', 'rgba(57, 255, 20, 0.60)', 1.5);
 
   // Неоновая подложка контура трассы
-  mctx.strokeStyle = 'rgba(255, 42, 133, 0.45)';
+  mctx.strokeStyle = 'rgba(255, 42, 133, 0.48)';
   mctx.lineWidth = isCompact ? 6 : 7;
   mctx.lineJoin = 'round';
   mctx.lineCap = 'round';
@@ -235,7 +372,7 @@ function buildCircuitMinimapCache(boxSize, isCompact) {
   mctx.font = `800 9px ${UI_FONT}`;
   mctx.textAlign = 'center';
   mctx.textBaseline = 'alphabetic';
-  mctx.fillText(t('hudTrackNum', { seed: state.circuitSeedId }), boxSize * 0.5, boxSize - 6);
+  mctx.fillText(t('hudTrackNum', { seed: state.circuitSeedId }), boxSize * 0.5, boxSize - 7);
 }
 
 /**
@@ -322,20 +459,20 @@ function renderFpsCounter(ctx) {
     if (!desktopMuteBtnEl && typeof document !== 'undefined') {
       desktopMuteBtnEl = document.getElementById('desktop-mute-btn');
     }
+    const canvasEl = ctx.canvas;
+    const cssW = (canvasEl && canvasEl.clientWidth) || state.logicalWidth;
+    const cssH = (canvasEl && canvasEl.clientHeight) || LOGICAL_HEIGHT;
     const btnW = desktopMuteBtnEl ? desktopMuteBtnEl.offsetWidth : 0;
     const btnH = desktopMuteBtnEl ? desktopMuteBtnEl.offsetHeight : 0;
-    const layoutKey = `${window.innerWidth}_${window.innerHeight}_${state.logicalWidth}_${btnW}_${btnH}`;
+    const layoutKey = `${cssW}_${cssH}_${state.logicalWidth}_${btnW}_${btnH}`;
     if (layoutKey !== cachedFpsLayoutKey) {
       cachedFpsLayoutKey = layoutKey;
-      const canvasEl = ctx.canvas;
-      const cssW = (canvasEl && canvasEl.clientWidth) || state.logicalWidth;
-      const cssH = (canvasEl && canvasEl.clientHeight) || LOGICAL_HEIGHT;
       const scaleX = state.logicalWidth / Math.max(1, cssW);
       const scaleY = LOGICAL_HEIGHT / Math.max(1, cssH);
 
       if (desktopMuteBtnEl && btnH > 0) {
         const btnBottomCss = desktopMuteBtnEl.offsetTop + btnH;
-        const btnRightCss = Math.max(0, cssW - (desktopMuteBtnEl.offsetLeft + desktopMuteBtnEl.offsetWidth));
+        const btnRightCss = Math.max(0, cssW - (desktopMuteBtnEl.offsetLeft + btnW));
         cachedDesktopFpsY = Math.round((btnBottomCss + 6) * scaleY);
         cachedDesktopFpsRightPad = Math.round(btnRightCss * scaleX);
       } else {
@@ -348,7 +485,7 @@ function renderFpsCounter(ctx) {
   }
 
   ctx.save();
-  drawHudCard(ctx, boxX, boxY, boxW, boxH, 6, 'rgba(13, 2, 33, 0.72)', 'rgba(184, 163, 224, 0.35)', 1);
+  drawHudCard(ctx, boxX, boxY, boxW, boxH, 5, 'rgba(13, 2, 33, 0.78)', 'rgba(184, 163, 224, 0.42)', 1);
 
   ctx.font = '800 11px monospace';
   ctx.textAlign = 'left';
@@ -363,6 +500,49 @@ function renderFpsCounter(ctx) {
 }
 
 /**
+ * Сегментированная шкала спидометра из наклонных аркадных делений с индикацией зоны штрафа скорости
+ */
+function renderSegmentedSpeedBar(ctx, barX, barY, barW, barH, barFillRatio, damageMaxKmh, isReversing) {
+  const segCount = SPEEDO_SEGMENTS;
+  const gap = 2.0;
+  const skew = 3.2;
+  const segW = (barW - skew - gap * (segCount - 1)) / segCount;
+
+  const litCount = Math.round(barFillRatio * segCount);
+  const allowedRatio = MathUtil.clamp(damageMaxKmh / BASE_MAX_KMH, 0, 1);
+  const allowedCount = isReversing ? segCount : Math.ceil(allowedRatio * segCount);
+
+  for (let i = 0; i < segCount; i++) {
+    const sx = barX + i * (segW + gap);
+    const isRestricted = !isReversing && i >= allowedCount;
+    const isLit = i < litCount && !isRestricted;
+
+    let color;
+    if (isLit) {
+      color = isReversing ? '#ffffff' : SPEEDO_SEG_COLORS[i];
+    } else if (isRestricted) {
+      color = 'rgba(255, 34, 88, 0.42)';
+    } else {
+      color = 'rgba(255, 255, 255, 0.12)';
+    }
+
+    fillSlantedBlock(ctx, sx, barY, segW, barH, skew, color);
+
+    // Верхний блик-кант на активных делениях усиливает неоновое свечение приборной панели
+    if (isLit) {
+      fillSlantedBlock(ctx, sx + skew * 0.72, barY, segW, 2.0, skew * 0.28, 'rgba(255, 255, 255, 0.42)');
+    }
+  }
+
+  // Яркая наклонная отсечка текущего лимита скорости при повреждениях кузова
+  if (!isReversing && allowedRatio < 1) {
+    const limitX = barX + allowedCount * (segW + gap) - gap * 0.5;
+    fillSlantedBlock(ctx, limitX - 1.5, barY - 2, 3.0, barH + 4, skew, '#ff2a55');
+    fillSlantedBlock(ctx, limitX - 0.5, barY - 1, 1.0, barH + 2, skew, '#ffffff');
+  }
+}
+
+/**
  * Основная отрисовка HUD поверх игровой сцены
  */
 export function renderHUD(ctx) {
@@ -370,6 +550,7 @@ export function renderHUD(ctx) {
   if (state.gameState !== STATE.PLAYING) return;
 
   const LOGICAL_WIDTH = state.logicalWidth;
+  const reduceMotion = Boolean(reducedMotionQuery && reducedMotionQuery.matches);
   ctx.save();
   ctx.textBaseline = 'alphabetic';
   // Табличная ширина цифр устраняет горизонтальное дрожание таймеров и спидометра
@@ -379,34 +560,40 @@ export function renderHUD(ctx) {
   const isCompact = state.cachedIsTouch || LOGICAL_WIDTH <= 780;
 
   if (state.gameMode === 'circuit') {
-    const leftBoxW = isCompact ? 184 : 215;
-    drawHudCard(ctx, 14, 14, leftBoxW, 76, 10, 'rgba(13, 2, 33, 0.78)', 'rgba(57, 255, 20, 0.55)', 1.5);
+    const leftBoxW = isCompact ? 186 : 218;
+    drawHudCard(ctx, 14, 14, leftBoxW, 76, 9, 'rgba(13, 2, 33, 0.82)', 'rgba(57, 255, 20, 0.62)', 1.6);
 
     ctx.fillStyle = '#39ff14';
-    ctx.font = `800 11px ${UI_FONT}`;
+    ctx.font = `800 10.5px ${UI_FONT}`;
     ctx.textAlign = 'left';
-    ctx.fillText(t('hudPosition'), 24, 33);
+    ctx.fillText(t('hudPosition'), 25, 32);
 
     const totalRacers = state.rivals.length + 1;
-    ctx.fillStyle = state.playerRank === 1 ? '#ffbe0b' : '#ffffff';
-    ctx.font = `900 23px ${UI_FONT}`;
-    ctx.fillText(`${state.playerRank} / ${totalRacers}`, 24, 58);
+    drawChromeSkewText(
+      ctx,
+      `${state.playerRank} / ${totalRacers}`,
+      25,
+      58,
+      23,
+      'left',
+      state.playerRank === 1 ? 'gold' : 'cyan'
+    );
 
     const displayLap = Math.min(state.circuitTotalLaps, Math.max(1, state.circuitCurrentLap));
     ctx.fillStyle = '#00f0ff';
     ctx.font = `800 12px ${UI_FONT}`;
     ctx.textAlign = 'right';
-    ctx.fillText(t('hudLap', { cur: displayLap, total: state.circuitTotalLaps }), 14 + leftBoxW - 10, 56);
+    ctx.fillText(t('hudLap', { cur: displayLap, total: state.circuitTotalLaps }), 14 + leftBoxW - 11, 56);
 
     ctx.fillStyle = '#ffd6e7';
     ctx.font = `700 11.5px ${UI_FONT}`;
     ctx.textAlign = 'left';
-    ctx.fillText(t('hudDistance', { km: (state.distanceMeters / 1000).toFixed(2) }), 24, 78);
+    ctx.fillText(t('hudDistance', { km: (state.distanceMeters / 1000).toFixed(2) }), 25, 78);
 
     let nextLeftPanelY = 98;
 
     if (state.isSlipstreaming) {
-      drawHudCard(ctx, 14, nextLeftPanelY, leftBoxW, 24, 8, 'rgba(57, 255, 20, 0.90)');
+      drawHudCard(ctx, 14, nextLeftPanelY, leftBoxW, 24, 6, 'rgba(57, 255, 20, 0.92)', '#d8ffcb', 1);
       ctx.fillStyle = '#0b1c08';
       ctx.font = `900 11px ${UI_FONT}`;
       ctx.textAlign = 'center';
@@ -416,19 +603,19 @@ export function renderHUD(ctx) {
     }
 
     if (state.difficulty === 'hardcore') {
-      drawHudCard(ctx, 14, nextLeftPanelY, leftBoxW, 38, 10, 'rgba(13, 2, 33, 0.78)', 'rgba(255, 190, 11, 0.55)', 1.5);
-      drawEngineHeatMeter(ctx, 24, nextLeftPanelY + 16, nextLeftPanelY + 23, leftBoxW - 20);
+      drawHudCard(ctx, 14, nextLeftPanelY, leftBoxW, 39, 8, 'rgba(13, 2, 33, 0.82)', 'rgba(255, 190, 11, 0.60)', 1.5);
+      drawEngineHeatMeter(ctx, 25, nextLeftPanelY + 16, nextLeftPanelY + 23, leftBoxW - 22);
     }
 
-    const centerW = isCompact ? 164 : 184;
+    const centerW = isCompact ? 170 : 190;
     drawHudCard(
       ctx,
       LOGICAL_WIDTH * 0.5 - centerW * 0.5,
       14,
       centerW,
       72,
-      12,
-      'rgba(13, 2, 33, 0.80)',
+      10,
+      'rgba(13, 2, 33, 0.84)',
       state.raceFinishCountdown > 0 ? '#ffbe0b' : '#39ff14',
       2
     );
@@ -444,74 +631,96 @@ export function renderHUD(ctx) {
       30
     );
 
-    ctx.fillStyle = '#ffffff';
-    ctx.font = isCompact ? `900 22px ${UI_FONT}` : `900 24px ${UI_FONT}`;
-    ctx.fillText(formatRaceTime(state.raceElapsedTime), LOGICAL_WIDTH * 0.5, 56);
+    drawChromeSkewText(
+      ctx,
+      formatRaceTime(state.raceElapsedTime),
+      LOGICAL_WIDTH * 0.5,
+      57,
+      isCompact ? 22 : 24,
+      'center',
+      state.raceFinishCountdown > 0 ? 'gold' : 'cyan'
+    );
 
     ctx.fillStyle = '#ffbe0b';
     ctx.font = `700 10px ${UI_FONT}`;
+    ctx.textAlign = 'center';
     const bestLapStr = state.bestLapTime !== null ? formatRaceTime(state.bestLapTime) : '--:--.--';
     ctx.fillText(t('hudBestLap', { time: bestLapStr }), LOGICAL_WIDTH * 0.5, 76);
 
     if (state.raceCountdownTimer > 0) {
       const countNum = Math.max(1, Math.ceil((state.raceCountdownTimer / GAME_CONFIG.circuit.countdownSec) * 3));
-      drawHudCard(ctx, LOGICAL_WIDTH * 0.5 - 70, 108, 140, 62, 14, 'rgba(13, 2, 33, 0.84)', '#ffbe0b', 2.5);
+      drawHudCard(ctx, LOGICAL_WIDTH * 0.5 - 70, 108, 140, 62, 12, 'rgba(13, 2, 33, 0.88)', '#ffbe0b', 2.5);
 
-      ctx.fillStyle = countNum === 1 ? '#39ff14' : '#ffbe0b';
-      ctx.font = `900 38px ${UI_FONT}`;
-      ctx.textAlign = 'center';
-      ctx.fillText(`${countNum}`, LOGICAL_WIDTH * 0.5, 151);
+      drawChromeSkewText(
+        ctx,
+        `${countNum}`,
+        LOGICAL_WIDTH * 0.5,
+        151,
+        38,
+        'center',
+        countNum === 1 ? 'green' : 'gold'
+      );
     }
 
     renderCircuitMinimap(ctx);
   } else {
-    const leftPanelW = 215;
+    const leftPanelW = 218;
     const innerPad = 12;
     const innerW = leftPanelW - innerPad * 2;
 
-    drawHudCard(ctx, 14, 14, leftPanelW, 76, 10, 'rgba(13, 2, 33, 0.72)', 'rgba(0, 240, 255, 0.45)', 1.5);
+    drawHudCard(ctx, 14, 14, leftPanelW, 76, 9, 'rgba(13, 2, 33, 0.78)', 'rgba(0, 240, 255, 0.56)', 1.6);
 
     ctx.fillStyle = '#00f0ff';
-    ctx.font = `800 11px ${UI_FONT}`;
+    ctx.font = `800 10.5px ${UI_FONT}`;
     ctx.textAlign = 'left';
-    ctx.fillText(t('hudScore'), 14 + innerPad, 33);
+    ctx.fillText(t('hudScore'), 14 + innerPad, 32);
 
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `900 24px ${UI_FONT}`;
-    ctx.fillText(Math.floor(state.score).toLocaleString(getNumberLocale()), 14 + innerPad, 58);
+    drawChromeSkewText(
+      ctx,
+      Math.floor(state.score).toLocaleString(getNumberLocale()),
+      14 + innerPad,
+      58,
+      24,
+      'left',
+      'cyan'
+    );
 
     ctx.fillStyle = '#ffd6e7';
     ctx.font = `700 12px ${UI_FONT}`;
+    ctx.textAlign = 'left';
     ctx.fillText(t('hudDistance', { km: (state.distanceMeters / 1000).toFixed(2) }), 14 + innerPad, 78);
 
     const showOncomingBadge = isOncomingBonusActive();
     if (showOncomingBadge) {
-      drawHudCard(ctx, 14, 98, 162, 26, 8, 'rgba(255, 190, 11, 0.92)');
+      drawHudCard(ctx, 14, 98, 166, 26, 6, 'rgba(255, 190, 11, 0.94)', '#fff3b0', 1);
       ctx.fillStyle = '#140326';
       ctx.font = `900 12px ${UI_FONT}`;
       ctx.textAlign = 'center';
-      ctx.fillText(t('hudOncoming2x'), 95, 115);
+      ctx.fillText(t('hudOncoming2x'), 97, 115);
       ctx.textAlign = 'left';
     }
 
     if (state.difficulty === 'hardcore') {
       const panelY = showOncomingBadge ? 132 : 98;
-      drawHudCard(ctx, 14, panelY, leftPanelW, 66, 10, 'rgba(13, 2, 33, 0.78)', 'rgba(255, 190, 11, 0.55)', 1.5);
+      drawHudCard(ctx, 14, panelY, leftPanelW, 67, 8, 'rgba(13, 2, 33, 0.82)', 'rgba(255, 190, 11, 0.60)', 1.5);
 
       ctx.fillStyle = '#ffbe0b';
-      ctx.font = `800 11px ${UI_FONT}`;
+      ctx.font = `800 10.5px ${UI_FONT}`;
       ctx.fillText(
         t('hudDurability', { cur: state.collisionsLeft, max: MAX_HARDCORE_COLLISIONS }),
         14 + innerPad,
         panelY + 18
       );
 
-      // Динамический расчёт ячеек прочности по ширине панели (не вылезает при изменении MAX_HARDCORE_COLLISIONS)
+      // Динамический расчёт наклонных ячеек прочности по ширине панели
       const cellGap = 5;
-      const cellW = (innerW - cellGap * Math.max(0, MAX_HARDCORE_COLLISIONS - 1)) / Math.max(1, MAX_HARDCORE_COLLISIONS);
+      const cellSkew = 3.0;
+      const cellW = (innerW - cellSkew - cellGap * Math.max(0, MAX_HARDCORE_COLLISIONS - 1)) / Math.max(1, MAX_HARDCORE_COLLISIONS);
       for (let i = 0; i < MAX_HARDCORE_COLLISIONS; i++) {
-        ctx.fillStyle = i < state.collisionsLeft ? '#39ff14' : 'rgba(255, 255, 255, 0.14)';
-        ctx.fillRect(14 + innerPad + i * (cellW + cellGap), panelY + 24, cellW, 8);
+        const cellCol = i < state.collisionsLeft
+          ? (state.collisionsLeft <= 2 ? '#ffbe0b' : '#39ff14')
+          : 'rgba(255, 255, 255, 0.14)';
+        fillSlantedBlock(ctx, 14 + innerPad + i * (cellW + cellGap), panelY + 24, cellW, 8, cellSkew, cellCol);
       }
 
       drawEngineHeatMeter(ctx, 14 + innerPad, panelY + 47, panelY + 52, innerW);
@@ -521,39 +730,48 @@ export function renderHUD(ctx) {
     const hasPenaltyFlash = state.timePenaltyFlash > 0;
     drawHudCard(
       ctx,
-      LOGICAL_WIDTH * 0.5 - 78,
+      LOGICAL_WIDTH * 0.5 - 80,
       14,
-      156,
+      160,
       68,
-      12,
+      10,
       hasPenaltyFlash
         ? 'rgba(170, 12, 58, 0.92)'
-        : (isLowTime ? 'rgba(120, 8, 45, 0.85)' : 'rgba(13, 2, 33, 0.78)'),
+        : (isLowTime ? 'rgba(120, 8, 45, 0.88)' : 'rgba(13, 2, 33, 0.82)'),
       hasPenaltyFlash ? '#ff4d8d' : (isLowTime ? '#ff2a85' : '#ffbe0b'),
       hasPenaltyFlash ? 2.5 : 2
     );
 
     ctx.fillStyle = hasPenaltyFlash ? '#ffffff' : (isLowTime ? '#ffd6e7' : '#ffbe0b');
-    ctx.font = `800 11px ${UI_FONT}`;
+    ctx.font = `800 10.5px ${UI_FONT}`;
     ctx.textAlign = 'center';
-    ctx.fillText(t('hudTime'), LOGICAL_WIDTH * 0.5, 32);
+    ctx.fillText(t('hudTime'), LOGICAL_WIDTH * 0.5, 31);
 
-    ctx.fillStyle = (hasPenaltyFlash || (isLowTime && Math.floor(state.animClockMs / 200) % 2 === 0)) ? '#ffbe0b' : '#ffffff';
-    ctx.font = `900 32px ${UI_FONT}`;
-    ctx.fillText(state.timeLeft.toFixed(1), LOGICAL_WIDTH * 0.5, 67);
+    const timerBlinkPeriod = reduceMotion ? 600 : 200;
+    const timerBlink = hasPenaltyFlash || (isLowTime && Math.floor(state.animClockMs / timerBlinkPeriod) % 2 === 0);
+    drawChromeSkewText(
+      ctx,
+      state.timeLeft.toFixed(1),
+      LOGICAL_WIDTH * 0.5,
+      67,
+      32,
+      'center',
+      timerBlink ? 'gold' : 'chrome'
+    );
 
     if (hasPenaltyFlash) {
       ctx.save();
       ctx.globalAlpha = Math.min(1, state.timePenaltyFlash * 1.4);
-      drawHudCard(ctx, LOGICAL_WIDTH * 0.5 - 46, 86, 92, 22, 6, '#ff2a85');
+      drawHudCard(ctx, LOGICAL_WIDTH * 0.5 - 48, 86, 96, 22, 5, '#ff2a85', '#ffd6e7', 1);
       ctx.fillStyle = '#ffffff';
       ctx.font = `900 13px ${UI_FONT}`;
+      ctx.textAlign = 'center';
       ctx.fillText(t('hudPenaltySec', { sec: Math.round(COLLISION_TIME_PENALTY) }), LOGICAL_WIDTH * 0.5, 101);
       ctx.restore();
     }
   }
 
-  // Правый нижний угол: расширенный цифровой спидометр (исключает наложение 3-значной скорости на плашки)
+  // Правый нижний угол: аркадный цифровой спидометр со срезанными углами, хромом и сегментированной шкалой
   const input = state.input;
   const isReversing =
     state.raceCountdownTimer <= 0 &&
@@ -564,8 +782,8 @@ export function renderHUD(ctx) {
     ? MathUtil.clamp(Math.abs(state.speed) / MAX_REVERSE_SPEED, 0, 1)
     : MathUtil.clamp(state.speed / MAX_SPEED, 0, 1);
 
-  const speedoW = 194;
-  const speedoH = 80;
+  const speedoW = 198;
+  const speedoH = 82;
   const speedoX = LOGICAL_WIDTH - speedoW - 14;
   const speedoY = LOGICAL_HEIGHT - speedoH - 14;
 
@@ -575,21 +793,21 @@ export function renderHUD(ctx) {
     speedoY,
     speedoW,
     speedoH,
-    12,
-    'rgba(13, 2, 33, 0.82)',
-    isReversing ? 'rgba(255, 255, 255, 0.75)' : 'rgba(255, 42, 133, 0.55)',
-    1.5
+    11,
+    'rgba(13, 2, 33, 0.86)',
+    isReversing ? 'rgba(255, 255, 255, 0.80)' : 'rgba(255, 42, 133, 0.65)',
+    1.6
   );
 
   const badgeX = speedoX + 12;
   const badgeW = 58;
 
   if (isReversing) {
-    drawHudCard(ctx, badgeX, speedoY + 16, 28, 30, 6, '#ffffff');
+    drawHudCard(ctx, badgeX, speedoY + 15, 28, 30, 5, '#ffffff');
     ctx.fillStyle = '#0d0221';
     ctx.font = `900 19px ${UI_FONT}`;
     ctx.textAlign = 'center';
-    ctx.fillText('R', badgeX + 14, speedoY + 38);
+    ctx.fillText('R', badgeX + 14, speedoY + 37);
   } else if (damageMaxKmh < BASE_MAX_KMH) {
     drawHudCard(
       ctx,
@@ -597,9 +815,9 @@ export function renderHUD(ctx) {
       speedoY + 10,
       badgeW,
       17,
-      5,
+      4,
       'rgba(255, 42, 95, 0.25)',
-      'rgba(255, 77, 120, 0.75)',
+      'rgba(255, 77, 120, 0.78)',
       1
     );
 
@@ -608,9 +826,10 @@ export function renderHUD(ctx) {
     ctx.textAlign = 'center';
     ctx.fillText(`MAX ${damageMaxKmh}`, badgeX + badgeW * 0.5, speedoY + 22);
 
-    // Приборный значок Check Engine вместо текстовой плашки «МОТОР»
+    // Приборный значок Check Engine
     if (state.gameMode !== 'circuit' && state.visualDamage >= 3) {
-      const blinkEngine = Math.floor(state.animClockMs / 260) % 2 === 0;
+      const engineBlinkPeriod = reduceMotion ? 600 : 260;
+      const blinkEngine = Math.floor(state.animClockMs / engineBlinkPeriod) % 2 === 0;
       const lampY = speedoY + 30;
       const lampH = 22;
       drawHudCard(
@@ -619,7 +838,7 @@ export function renderHUD(ctx) {
         lampY,
         badgeW,
         lampH,
-        5,
+        4,
         blinkEngine ? 'rgba(255, 145, 0, 0.20)' : 'rgba(255, 110, 0, 0.06)',
         blinkEngine ? 'rgba(255, 174, 0, 0.85)' : 'rgba(255, 130, 0, 0.30)',
         1
@@ -628,13 +847,20 @@ export function renderHUD(ctx) {
     }
   }
 
-  ctx.fillStyle = '#ffffff';
-  ctx.font = `900 34px ${UI_FONT}`;
-  ctx.textAlign = 'right';
-  ctx.fillText(`${kmh}`, LOGICAL_WIDTH - 64, LOGICAL_HEIGHT - 46);
+  // Наклонные хромированные цифры текущей скорости
+  drawChromeSkewText(
+    ctx,
+    `${kmh}`,
+    LOGICAL_WIDTH - 64,
+    LOGICAL_HEIGHT - 46,
+    34,
+    'right',
+    isReversing ? 'reverse' : 'chrome'
+  );
 
   ctx.fillStyle = isReversing ? '#ffffff' : '#00f0ff';
-  ctx.font = `800 13px ${UI_FONT}`;
+  ctx.font = `800 12.5px ${UI_FONT}`;
+  ctx.textAlign = 'right';
   ctx.fillText(t('hudKmh'), LOGICAL_WIDTH - 22, LOGICAL_HEIGHT - 46);
 
   const barX = speedoX + 13;
@@ -642,75 +868,40 @@ export function renderHUD(ctx) {
   const barW = speedoW - 26;
   const barH = 11;
 
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
-  ctx.fillRect(barX, barY, barW, barH);
+  renderSegmentedSpeedBar(ctx, barX, barY, barW, barH, barFillRatio, damageMaxKmh, isReversing);
 
-  if (isReversing) {
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(barX, barY, barW * barFillRatio, barH);
-  } else {
-    const allowedRatio = MathUtil.clamp(damageMaxKmh / BASE_MAX_KMH, 0, 1);
-    if (allowedRatio < 1) {
-      const restrictedX = barX + barW * allowedRatio;
-      const restrictedW = barW * (1 - allowedRatio);
-
-      ctx.fillStyle = 'rgba(255, 34, 88, 0.45)';
-      ctx.fillRect(restrictedX, barY, restrictedW, barH);
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(restrictedX, barY, restrictedW, barH);
-      ctx.clip();
-
-      ctx.strokeStyle = 'rgba(255, 92, 130, 0.85)';
-      ctx.lineWidth = 1.6;
-      for (let sx = restrictedX - barH; sx < restrictedX + restrictedW + barH; sx += 6) {
-        ctx.beginPath();
-        ctx.moveTo(sx, barY + barH);
-        ctx.lineTo(sx + barH, barY);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    if (!cachedSpeedGrad || cachedSpeedGradX !== barX || cachedSpeedGradW !== barW) {
-      const grad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
-      grad.addColorStop(0, '#00f0ff');
-      grad.addColorStop(0.65, '#ffbe0b');
-      grad.addColorStop(1, '#ff2a85');
-      cachedSpeedGrad = grad;
-      cachedSpeedGradX = barX;
-      cachedSpeedGradW = barW;
-    }
-    ctx.fillStyle = cachedSpeedGrad;
-    ctx.fillRect(barX, barY, barW * barFillRatio, barH);
-
-    if (allowedRatio < 1) {
-      const limitLineX = barX + barW * allowedRatio;
-      ctx.fillStyle = '#ff2a55';
-      ctx.fillRect(limitLineX - 1.5, barY - 2, 3, barH + 4);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(limitLineX - 0.5, barY - 1, 1, barH + 2);
-    }
-  }
-
+  // Центральный аркадный баннер уведомлений со срезанными углами и курсивным наклоном текста
   if (state.bannerTimer > 0 && state.bannerText) {
     const alpha = Math.min(1, state.bannerTimer * 2);
     const maxBannerW = LOGICAL_WIDTH - 48;
     const bannerY = 224;
+    const fontPx = isCompact ? 18 : 22;
     ctx.globalAlpha = alpha;
-    ctx.font = isCompact ? `900 18px ${UI_FONT}` : `900 22px ${UI_FONT}`;
+    ctx.font = `900 ${fontPx}px ${UI_FONT}`;
     ctx.textAlign = 'center';
 
     const measuredW = Math.min(maxBannerW, ctx.measureText(state.bannerText).width);
-    const pillW = measuredW + 28;
-    const pillH = isCompact ? 30 : 34;
-    drawHudCard(ctx, LOGICAL_WIDTH * 0.5 - pillW * 0.5, bannerY - pillH * 0.68, pillW, pillH, 9, 'rgba(13, 2, 33, 0.78)');
+    const pillW = measuredW + 34;
+    const pillH = isCompact ? 32 : 36;
+    drawHudCard(
+      ctx,
+      LOGICAL_WIDTH * 0.5 - pillW * 0.5,
+      bannerY - pillH * 0.68,
+      pillW,
+      pillH,
+      8,
+      'rgba(13, 2, 33, 0.84)',
+      state.bannerColor,
+      1.5
+    );
 
+    ctx.save();
+    ctx.transform(1, 0, -0.10, 1, LOGICAL_WIDTH * 0.5, bannerY);
     ctx.fillStyle = '#140326';
-    ctx.fillText(state.bannerText, LOGICAL_WIDTH * 0.5 + 2, bannerY + 2, maxBannerW);
+    ctx.fillText(state.bannerText, 2, 2, maxBannerW);
     ctx.fillStyle = state.bannerColor;
-    ctx.fillText(state.bannerText, LOGICAL_WIDTH * 0.5, bannerY, maxBannerW);
+    ctx.fillText(state.bannerText, 0, 0, maxBannerW);
+    ctx.restore();
   }
 
   ctx.restore();

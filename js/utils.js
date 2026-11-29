@@ -82,6 +82,9 @@ export const MathUtil = {
   exponentialFog(distance, density) {
     return 1 - Math.exp(-distance * distance * density);
   },
+  expSmoothing(rate, dt) {
+    return 1 - Math.exp(-rate * dt);
+  },
   shadeHex(hex, factor) {
     if (typeof hex !== 'string') return hex;
 
@@ -102,7 +105,7 @@ export const MathUtil = {
         shades: []
       };
       if (shadeCache.size >= MAX_SHADE_BASE_COLORS) {
-        shadeCache.clear();
+        shadeCache.delete(shadeCache.keys().next().value);
       }
       shadeCache.set(hex, entry);
     }
@@ -143,4 +146,17 @@ export function getShortestTrackDz(fromZ, toZ, totalLen) {
   let dz = (((toZ - fromZ) % totalLen) + totalLen) % totalLen;
   if (dz > totalLen * 0.5) dz -= totalLen;
   return dz;
+}
+
+/**
+ * Детерминированный генератор псевдослучайных чисел Mulberry32 (для воспроизводимой геометрии ТРЕК #XXXX)
+ */
+export function createSeededRandom(seed) {
+  let a = (Number(seed) | 0) >>> 0;
+  return function nextSeededRandom() {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }

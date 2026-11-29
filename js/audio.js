@@ -45,6 +45,10 @@ export class RetroAudioEngine {
     this.noiseNode = null;
     this.noiseFilter = null;
     this.noiseGain = null;
+
+    this.silenceSinceMs = 0;
+    this._resuming = false;
+    this._suspending = false;
   }
 
   /**
@@ -60,12 +64,42 @@ export class RetroAudioEngine {
   }
 
   /**
-   * Возобновляет контекст только если он приостановлен политикой автозапуска или iOS-прерыванием
+   * Возобновляет контекст только если он приостановлен политикой автозапуска, экономией энергии или iOS-прерыванием
    */
   _resumeIfNeeded() {
-    if (this.ctx && (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted')) {
-      this.ctx.resume().catch(() => {});
+    this.silenceSinceMs = 0;
+    if (
+      this.ctx &&
+      !this._resuming &&
+      (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted')
+    ) {
+      this._resuming = true;
+      this.ctx.resume().catch(() => {}).finally(() => {
+        this._resuming = false;
+      });
     }
+  }
+
+  /**
+   * Безопасно переводит работающий AudioContext в спящий режим без дублирования промисов
+   */
+  _suspendIfRunning() {
+    if (this.ctx && !this._suspending && this.ctx.state === 'running') {
+      this._suspending = true;
+      this.ctx.suspend().catch(() => {}).finally(() => {
+        this._suspending = false;
+      });
+    }
+  }
+
+  /**
+   * Мгновенно гасит непрерывные каналы и усыпляет граф Web Audio API при сворачивании вкладки
+   */
+  suspendImmediate() {
+    if (!this.initialized || !this.ctx) return;
+    this._silenceContinuousChannels(this.ctx.currentTime, 0.015, true);
+    this.silenceSinceMs = typeof performance !== 'undefined' ? performance.now() : 1;
+    this._suspendIfRunning();
   }
 
   /**
@@ -175,6 +209,7 @@ export class RetroAudioEngine {
     if (!this.muted) {
       this.init();
     } else if (this.initialized && this.ctx) {
+      this.silenceSinceMs = 0;
       this._silenceContinuousChannels(this.ctx.currentTime, 0.03, false);
     }
     return this.muted;
@@ -307,8 +342,17 @@ export class RetroAudioEngine {
 
     if (this.muted || !isPlaying) {
       this._silenceContinuousChannels(now, 0.05, true);
+      const wallMs = typeof performance !== 'undefined' ? performance.now() : 0;
+      if (this.silenceSinceMs === 0) {
+        this.silenceSinceMs = wallMs;
+      } else if (wallMs - this.silenceSinceMs > 260) {
+        // Усыпляем аудио-поток после плавного затухания огибающей (0 щелчков и 0% нагрузки в простое)
+        this._suspendIfRunning();
+      }
       return;
     }
+
+    this._resumeIfNeeded();
 
     const safeSpeed = Number.isFinite(speedRatio) ? speedRatio : 0;
     const safeDamage = Number.isFinite(damageRatio) ? damageRatio : 0;

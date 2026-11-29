@@ -21,15 +21,29 @@ import {
   MIN_SPRITE_CAM_Z,
   MIN_CAR_CAM_Z,
   project,
+  resetSynthwaveFxBatches,
+  flushAnamorphicFlares,
+  renderSpeedLines
+} from './renderCore.js';
+import {
   renderBackground,
+  renderHorizonCoastClosure
+} from './renderBackdrop.js';
+import {
   renderSegment,
+  renderCoastalBackface,
+  renderNeonGroundGrid,
   renderRoadHeadlights,
+  renderWetRoadReflections
+} from './renderRoad.js';
+import {
   renderGuardrail,
   renderOverheadArchPillarsClipped,
   renderOverheadArchBeam,
   renderSpriteGroundShadow,
+  render3DBuilding,
   renderSprite
-} from './renderWorld.js';
+} from './renderProps.js';
 import { renderTrafficCar, renderPlayerCar } from './renderCars.js';
 
 // Кэши разобранных цветов и запечённых offscreen-спрайтов мягких частиц
@@ -44,11 +58,15 @@ const FG_KIND_GUARDRAIL = 2;
 const FG_KIND_SPRITE = 3;
 const FG_KIND_ARCH_FULL = 4;
 const FG_KIND_ARCH_BEAM = 5;
+const FG_KIND_BUILDING_3D = 6;
 
 // Постоянный пул слотов переднего плана (0 аллокаций в куче при обгонах и проезде мимо столбов/арок)
 const _fgItemPool = [];
 const _foregroundItems = [];
 const _segCarsScratch = [];
+// Типизированные буферы обратного прохода полотна (0 аллокаций: 0 — пропуск, 1 — полотно, 2 — откос за перегибом холма)
+const _segDrawKind = new Uint8Array(DRAW_DISTANCE);
+const _segFogAlpha = new Float32Array(DRAW_DISTANCE);
 let _hoodParticlesRendered = false;
 
 /**
@@ -126,8 +144,9 @@ function parseParticleColor(color) {
     }
   }
 
-  if (particleColorCache.size > 256) {
-    particleColorCache.clear();
+  // Плавное FIFO-вытеснение старейшей записи без полного сброса кэша
+  if (particleColorCache.size >= 256) {
+    particleColorCache.delete(particleColorCache.keys().next().value);
   }
   particleColorCache.set(color, parsed);
   return parsed;
@@ -164,8 +183,9 @@ function getSoftParticleSprite(c) {
     octx.fill();
   }
 
-  if (softParticleSpriteCache.size > 64) {
-    softParticleSpriteCache.clear();
+  // Плавное FIFO-вытеснение исключает пересоздание десятков offscreen-канвасов посреди кадра
+  if (softParticleSpriteCache.size >= 64) {
+    softParticleSpriteCache.delete(softParticleSpriteCache.keys().next().value);
   }
   softParticleSpriteCache.set(c.spriteKey, off);
   return off;
@@ -252,10 +272,12 @@ function renderHoodParticlesLayer(ctx) {
 }
 
 /**
- * Главный конвейер отрисовки кадра 3D-сцены и HUD
+ * Главный конвейер отрисовки кадра 3D-сцены, эффектов Synthwave и HUD
  */
 export function renderFrame(ctx) {
   const frameId = ++state.frameCounter;
+  resetSynthwaveFxBatches();
+
   const LOGICAL_WIDTH = state.logicalWidth;
   const segments = state.segments;
   const trackLength = state.trackLength;
@@ -273,9 +295,8 @@ export function renderFrame(ctx) {
     ctx.translate(-LOGICAL_WIDTH * 0.5, -LOGICAL_HEIGHT * 0.5);
   }
 
-  renderBackground(ctx);
-
   if (!segments.length) {
+    renderBackground(ctx);
     if (hasRollTransform) ctx.restore();
     return;
   }
@@ -293,6 +314,9 @@ export function renderFrame(ctx) {
   const effectiveCamWorldX = effectiveCamXNorm * ROAD_WIDTH;
   const cameraWorldY = playerY + CAMERA_HEIGHT;
 
+  // Передаём точную мировую высоту камеры, чтобы плоский океан сохранял строгую горизонталь на холмах
+  renderBackground(ctx, cameraWorldY);
+
   // Запас +18px снизу гарантирует закрытие нижних углов экрана при максимальном угле крена камеры
   let maxY = LOGICAL_HEIGHT + 18 + Math.max(0, state.cameraPitch);
 
@@ -301,9 +325,11 @@ export function renderFrame(ctx) {
   let x = 0.5 * baseSegment.curve * basePercent * basePercent;
   let dx = -(baseSegment.curve * basePercent);
 
+  const isCircuit = state.gameMode === 'circuit';
   const invDrawDist = 1 / DRAW_DISTANCE;
+  let farthestProjectedSeg = null;
 
-  // 1. Прямой проход (от камеры к горизонту): проекция вершин и отрисовка полотна дороги
+  // 1а. Прямой проход (от камеры к горизонту): проекция вершин, расчёт линии отсечения холмов (seg.clip) и видимости
   for (let n = 0; n < DRAW_DISTANCE; n++) {
     const segIndex = (baseSegment.index + n) % segments.length;
     const seg = segments[segIndex];
@@ -337,28 +363,86 @@ export function renderFrame(ctx) {
     x += stepX;
     dx += seg.curve;
     seg.clip = maxY;
-
-    if (seg.p2.camera.z > MIN_SAMPLE_CAM_Z) {
-      seg.projectedFrame = frameId;
-    }
-
-    if (
-      seg.p1.camera.z <= state.activeCameraDepth ||
-      seg.p2.screen.y >= seg.p1.screen.y ||
-      seg.p2.screen.y >= maxY
-    ) {
-      continue;
-    }
+    _segDrawKind[n] = 0;
 
     const distRatio = Math.max(0, n - basePercent) * invDrawDist;
     const fogNorm = distRatio > 0.72 ? (distRatio - 0.72) / 0.28 : 0;
-    const fog = fogNorm > 0 ? MathUtil.exponentialFog(fogNorm, FOG_DENSITY) * 0.28 : 0;
-    renderSegment(ctx, seg, n, fog);
+    _segFogAlpha[n] = fogNorm > 0 ? MathUtil.exponentialFog(fogNorm, FOG_DENSITY) * 0.28 : 0;
 
+    if (seg.p2.camera.z > MIN_SAMPLE_CAM_Z) {
+      seg.projectedFrame = frameId;
+      farthestProjectedSeg = seg;
+    }
+
+    if (seg.p1.camera.z <= state.activeCameraDepth) {
+      continue;
+    }
+
+    if (seg.p2.screen.y >= seg.p1.screen.y) {
+      // Обратный склон холма за перегибом на шоссе: рисуем без отсечения по maxY,
+      // так как в обратном проходе художника ближний холм сам перекроет скрытую часть суши, а берег слева останется целым
+      if (!isCircuit && seg.p2.camera.z > state.activeCameraDepth && seg.p1.screen.y < LOGICAL_HEIGHT + 24) {
+        _segDrawKind[n] = 2;
+      }
+      continue;
+    }
+
+    if (seg.p2.screen.y >= maxY) {
+      // На прибрежном шоссе низину за гребнем холма тоже рисуем в обратном проходе (без изменения maxY),
+      // чтобы при левом изгибе трассы не возникали дыры с просвечивающим океаном в береговой линии
+      if (!isCircuit && seg.p2.screen.y < LOGICAL_HEIGHT + 24) {
+        _segDrawKind[n] = 1;
+      }
+      continue;
+    }
+
+    _segDrawKind[n] = 1;
     maxY = seg.p2.screen.y;
   }
 
+  // 1а-бис. Смыкание дальней береговой линии от границы DRAW_DISTANCE до линии горизонта (устраняет обрыв в воду)
+  if (!isCircuit && farthestProjectedSeg) {
+    renderHorizonCoastClosure(ctx, farthestProjectedSeg);
+  }
+
+  // 1б. Обратный проход художника (от горизонта к камере): ближние холмы и береговые откосы чисто перекрывают дальние
+  for (let n = DRAW_DISTANCE - 1; n >= 0; n--) {
+    const kind = _segDrawKind[n];
+    if (kind === 0) continue;
+    const seg = segments[(baseSegment.index + n) % segments.length];
+    if (kind === 1) {
+      renderSegment(ctx, seg, n, _segFogAlpha[n]);
+    } else {
+      renderCoastalBackface(ctx, seg, n, _segFogAlpha[n]);
+    }
+  }
+
+  // 1в. Слой поверхности мира: перспективная неоновая сетка на обочине, свет фар и отражения на мокром асфальте
+  renderNeonGroundGrid(ctx, baseSegment);
   renderRoadHeadlights(ctx);
+  renderWetRoadReflections(ctx, baseSegment);
+
+  // 1г. Второй слой городской застройки в кольцевом режиме (спрайтовые небоскрёбы строго позади 3D-домов и улицы)
+  if (isCircuit) {
+    for (let n = DRAW_DISTANCE - 1; n >= 0; n--) {
+      const seg = segments[(baseSegment.index + n) % segments.length];
+      if (seg.sprites.length === 0) continue;
+      const segCamZ = seg.p1.camera.z;
+      if (segCamZ <= MIN_SPRITE_CAM_Z) continue;
+
+      const spriteScale = seg.p1.screen.scale;
+      const spriteBaseX = seg.p1.screen.x;
+      const spriteY = seg.p1.screen.y;
+      const distRatio = Math.max(0, n - basePercent) * invDrawDist;
+
+      for (let i = 0; i < seg.sprites.length; i++) {
+        const sp = seg.sprites[i];
+        if (sp.type !== 'city_building_bg') continue;
+        const spriteX = spriteBaseX + (spriteScale * sp.offset * ROAD_WIDTH * PROJ_HALF_WIDTH);
+        renderSprite(ctx, sp, spriteScale, spriteX, spriteY, seg.clip, distRatio, false);
+      }
+    }
+  }
 
   const isTotalWreckGameOver =
     state.gameState === STATE.GAMEOVER &&
@@ -393,6 +477,22 @@ export function renderFrame(ctx) {
     const seg = segments[segIndex];
     const segCamZ = seg.p1.camera.z;
     const distRatio = Math.max(0, n - basePercent) * invDrawDist;
+
+    // 2.0 Первый слой городской застройки: объёмные 3D-дома (привязаны к дальнему торцу seg для чистого перекрытия)
+    if (isCircuit && segCamZ > MIN_SAMPLE_CAM_Z && seg.sprites.length > 0) {
+      for (let i = 0; i < seg.sprites.length; i++) {
+        const sp = seg.sprites[i];
+        if (sp.type !== 'city_building_3d') continue;
+        if (segCamZ < foregroundThresholdZ) {
+          const item = pushForegroundItem(FG_KIND_BUILDING_3D, segCamZ, -1);
+          item.sprite = sp;
+          item.seg = seg;
+          item.distRatio = distRatio;
+        } else {
+          render3DBuilding(ctx, sp, seg, distRatio);
+        }
+      }
+    }
 
     // 2а. Отбойники сегмента
     if (state.gameMode === 'circuit' && segCamZ > MIN_GUARDRAIL_CAM_Z && (seg.guardrailLeft || seg.guardrailRight)) {
@@ -466,14 +566,16 @@ export function renderFrame(ctx) {
       const spriteScale = seg.p1.screen.scale;
       const spriteBaseX = seg.p1.screen.x;
       const spriteY = seg.p1.screen.y;
+      const spriteCount = seg.sprites.length;
 
-      for (let i = 0; i < seg.sprites.length; i++) {
-        const sp = seg.sprites[i];
-        const spriteX = spriteBaseX + (spriteScale * sp.offset * ROAD_WIDTH * PROJ_HALF_WIDTH);
-        const isArch = sp.type === 'start_arch' || sp.type === 'checkpoint_arch';
+      if (segCamZ < foregroundThresholdZ) {
+        for (let i = 0; i < spriteCount; i++) {
+          const sp = seg.sprites[i];
+          if (sp.type === 'city_building_3d' || sp.type === 'city_building_bg') continue;
+          const spriteX = spriteBaseX + (spriteScale * sp.offset * ROAD_WIDTH * PROJ_HALF_WIDTH);
+          const isArch = sp.type === 'start_arch' || sp.type === 'checkpoint_arch';
 
-        if (segCamZ < foregroundThresholdZ) {
-          // Тень кладём на землю сразу (под шины машин), а сам столб/пальму/щит/арку — в Z-очередь переднего плана
+          // Тень кладём на землю сразу (под шины машин), а сам объект — в Z-очередь переднего плана
           renderSpriteGroundShadow(ctx, sp, spriteScale, spriteX, spriteY, seg.clip);
 
           const item = pushForegroundItem(
@@ -488,27 +590,34 @@ export function renderFrame(ctx) {
           item.clip = seg.clip;
           item.distRatio = distRatio;
           item.isStartFinish = sp.type === 'start_arch';
-          continue;
         }
+      } else {
+        for (let i = 0; i < spriteCount; i++) {
+          const sp = seg.sprites[i];
+          if (sp.type === 'city_building_3d' || sp.type === 'city_building_bg') continue;
 
-        renderSprite(ctx, sp, spriteScale, spriteX, spriteY, seg.clip, distRatio, true);
+          const spriteX = spriteBaseX + (spriteScale * sp.offset * ROAD_WIDTH * PROJ_HALF_WIDTH);
+          const isArch = sp.type === 'start_arch' || sp.type === 'checkpoint_arch';
 
-        if (isArch) {
-          if (segCamZ < foregroundThresholdZ + 220) {
-            // При заезде капота под арку её опоры уже позади центра машины, но верхняя балка остаётся над крышей
-            const item = pushForegroundItem(
-              FG_KIND_ARCH_BEAM,
-              Math.min(segCamZ, activePlayerCenterZ - 0.5),
-              3
-            );
-            item.scale = spriteScale;
-            item.x = spriteX;
-            item.y = spriteY;
-            item.clip = seg.clip;
-            item.distRatio = distRatio;
-            item.isStartFinish = sp.type === 'start_arch';
-          } else {
-            renderOverheadArchBeam(ctx, spriteScale, spriteX, spriteY, seg.clip, sp.type === 'start_arch', distRatio);
+          renderSprite(ctx, sp, spriteScale, spriteX, spriteY, seg.clip, distRatio, true);
+
+          if (isArch) {
+            if (segCamZ < foregroundThresholdZ + 220) {
+              // При заезде капота под арку её опоры уже позади центра машины, но верхняя балка остаётся над крышей
+              const item = pushForegroundItem(
+                FG_KIND_ARCH_BEAM,
+                Math.min(segCamZ, activePlayerCenterZ - 0.5),
+                3
+              );
+              item.scale = spriteScale;
+              item.x = spriteX;
+              item.y = spriteY;
+              item.clip = seg.clip;
+              item.distRatio = distRatio;
+              item.isStartFinish = sp.type === 'start_arch';
+            } else {
+              renderOverheadArchBeam(ctx, spriteScale, spriteX, spriteY, seg.clip, sp.type === 'start_arch', distRatio);
+            }
           }
         }
       }
@@ -558,11 +667,16 @@ export function renderFrame(ctx) {
       case FG_KIND_ARCH_BEAM:
         renderOverheadArchBeam(ctx, item.scale, item.x, item.y, item.clip, item.isStartFinish, item.distRatio);
         break;
+      case FG_KIND_BUILDING_3D:
+        render3DBuilding(ctx, item.sprite, item.seg, item.distRatio);
+        break;
     }
   }
 
-  // 4. Экранный слой внешних частиц (дым шин, пыль, выхлоп, искры ударов и осколки спойлера)
+  // 4. Экранный слой внешних частиц, остаточные блики и линии скорости
   renderParticles(ctx, _hoodParticlesRendered ? 'foreground' : 'all');
+  flushAnamorphicFlares(ctx);
+  renderSpeedLines(ctx);
 
   if (hasRollTransform) {
     ctx.restore();

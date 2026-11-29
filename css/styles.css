@@ -1,5 +1,5 @@
 /* ==========================================================================
-   ПАЛИТРА И БАЗОВЫЕ СТИЛИ (ZERO-SETUP)
+   ПАЛИТРА И БАЗОВЫЕ СТИЛИ (ZERO-SETUP • SYNTHWAVE EDITION)
    ========================================================================== */
 :root {
   --bg-deep: #0d0221;
@@ -24,12 +24,71 @@ button {
   font-family: inherit;
 }
 
+button:focus-visible {
+  outline: 2px solid var(--neon-amber);
+  outline-offset: 2px;
+}
+
+/* Векторные SVG-иконки кнопок (одинаковый рендер на всех ОС и устройствах) */
+.svg-sprite {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.ui-icon {
+  display: inline-block;
+  width: 1.05em;
+  height: 1.05em;
+  flex-shrink: 0;
+  fill: currentColor;
+  pointer-events: none;
+}
+
+.icon-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  pointer-events: none;
+}
+
+.icon-pair .ui-icon {
+  width: 0.95em;
+  height: 0.95em;
+}
+
+.btn-label {
+  pointer-events: none;
+}
+
+.touch-arrow-icon {
+  width: 1.05em;
+  height: 1.05em;
+}
+
+.pause-toggle-btn .icon-play,
+.mute-btn .icon-vol-off {
+  display: none;
+}
+
+.pause-toggle-btn.is-paused .icon-pause,
+.mute-btn.is-muted .icon-vol-on {
+  display: none;
+}
+
+.pause-toggle-btn.is-paused .icon-play,
+.mute-btn.is-muted .icon-vol-off {
+  display: inline-block;
+}
+
 html,
 body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: radial-gradient(circle at center, #16092b 0%, #07030f 100%);
+  background: radial-gradient(circle at center, #180733 0%, #06020e 100%);
   font-family: var(--ui-font);
   color: #ffffff;
   display: flex;
@@ -68,17 +127,23 @@ body {
 }
 
 .top-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   background: rgba(13, 2, 33, 0.90);
   border: 1.5px solid rgba(0, 240, 255, 0.55);
   color: var(--neon-cyan);
-  border-radius: 10px;
+  border-radius: 6px;
   padding: 6px 12px;
   font-size: 11px;
   font-weight: 800;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.6px;
   white-space: nowrap;
   cursor: pointer;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 4px 12px rgba(0, 0, 0, 0.45);
   transition: transform 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
 }
 
@@ -109,12 +174,12 @@ body {
   align-items: center;
   justify-content: center;
   box-shadow:
-    0 0 50px rgba(255, 42, 133, 0.28),
-    0 0 110px rgba(0, 229, 255, 0.14),
+    0 0 54px rgba(255, 42, 133, 0.30),
+    0 0 115px rgba(0, 229, 255, 0.16),
     0 20px 60px rgba(0, 0, 0, 0.85);
-  border-radius: 14px;
+  border-radius: 12px;
   overflow: hidden;
-  border: 2px solid rgba(255, 110, 199, 0.35);
+  border: 2px solid rgba(255, 92, 178, 0.42);
   background: var(--bg-deep);
 }
 
@@ -144,22 +209,27 @@ canvas {
   top: 10px;
   right: 10px;
   z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   background: rgba(13, 2, 33, 0.88);
-  border: 1.5px solid rgba(0, 240, 255, 0.55);
+  border: 1.5px solid rgba(0, 240, 255, 0.58);
   color: var(--neon-cyan);
-  border-radius: 10px;
+  border-radius: 6px;
   padding: 6px 11px;
   font-size: 12px;
   font-weight: 800;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.6px;
   white-space: nowrap;
   cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(0, 240, 255, 0.18);
   transition: transform 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
 
 #desktop-mute-btn:hover {
   background: rgba(0, 240, 255, 0.18);
-  box-shadow: 0 0 14px rgba(0, 240, 255, 0.45);
+  box-shadow: 0 0 14px rgba(0, 240, 255, 0.48);
   transform: translateY(-1px);
 }
 
@@ -178,7 +248,7 @@ canvas {
   flex-direction: column;
   align-items: center;
   justify-content: flex-start;
-  padding: 14px 20px;
+  padding: 12px 20px;
   text-align: center;
   background: radial-gradient(
     circle at center,
@@ -218,17 +288,17 @@ canvas {
 
 /* Запас line-height и padding предотвращает срезание диакритики («Й») и курсивных краёв */
 .game-title {
-  font-size: clamp(22px, 5.1vw, 56px);
+  font-size: clamp(22px, 5.1vw, 54px);
   font-weight: 900;
   font-style: italic;
   line-height: 1.12;
   letter-spacing: 2px;
   text-transform: uppercase;
-  background: linear-gradient(180deg, #ffffff 0%, #7ce8ff 35%, var(--neon-pink) 68%, var(--neon-amber) 100%);
+  background: linear-gradient(180deg, #ffffff 0%, #80f4ff 34%, var(--neon-pink) 68%, var(--neon-amber) 100%);
   -webkit-background-clip: text;
   background-clip: text;
   -webkit-text-fill-color: transparent;
-  filter: drop-shadow(0 4px 0 #240046) drop-shadow(0 0 22px rgba(255, 42, 133, 0.7));
+  filter: drop-shadow(0 4px 0 #240046) drop-shadow(0 0 22px rgba(255, 42, 133, 0.72));
   margin-bottom: 5px;
   padding: 2px 12px;
 }
@@ -242,7 +312,7 @@ canvas {
   text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85);
 }
 
-/* Селекторы режима трассы, сложности и настроек */
+/* Селекторы режима трассы, сложности и настроек с чёткими аркадными гранями */
 .setup-panel {
   display: flex;
   flex-direction: column;
@@ -257,11 +327,14 @@ canvas {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  background: rgba(13, 2, 33, 0.82);
-  border: 1px solid rgba(0, 240, 255, 0.25);
-  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(16, 4, 42, 0.88) 0%, rgba(11, 2, 29, 0.84) 100%);
+  border: 1px solid rgba(0, 240, 255, 0.30);
+  border-left: 3px solid var(--neon-pink);
+  border-radius: 7px;
   padding: 6px 8px 6px 12px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 3px 10px rgba(0, 0, 0, 0.35);
 }
 
 .setup-label {
@@ -278,10 +351,10 @@ canvas {
   flex: 1;
   max-width: 495px;
   gap: 6px;
-  background: rgba(6, 1, 16, 0.75);
+  background: rgba(6, 1, 16, 0.78);
   padding: 3px;
-  border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
 }
 
 .mode-pill {
@@ -297,7 +370,7 @@ canvas {
   justify-content: center;
   gap: 5px;
   padding: 7px 8px;
-  border-radius: 7px;
+  border-radius: 5px;
   border: 1.5px solid transparent;
   background: transparent;
   color: #a992d1;
@@ -343,49 +416,61 @@ canvas {
     0 0 14px var(--pill-box-glow);
 }
 
-/* Балансировка акцентов и компактная посадка 4 строк в меню настроек */
+/* Балансировка акцентов и компактная посадка 5 строк в меню настроек */
 .settings-panel {
-  max-width: 560px;
-  gap: 6px;
-  margin-bottom: 12px;
+  max-width: 576px;
+  gap: 5px;
+  margin-bottom: 10px;
 }
 
 .settings-panel .setup-row {
-  gap: 20px;
-  padding: 6px 10px 6px 16px;
+  gap: 18px;
+  padding: 5px 9px 5px 14px;
+  border-left-color: rgba(0, 240, 255, 0.65);
 }
 
 .settings-panel .setup-label {
   color: #efe7ff;
-  font-size: clamp(11px, 1.3vw, 13px);
-  letter-spacing: 1px;
+  font-size: clamp(10.5px, 1.28vw, 12.5px);
+  letter-spacing: 0.9px;
   text-align: left;
   text-shadow: 0 0 8px rgba(239, 231, 255, 0.22);
 }
 
 .settings-panel .setup-options {
-  flex: 0 0 208px;
+  flex: 0 0 232px;
   gap: 4px;
   padding: 2px;
-  background: rgba(6, 1, 16, 0.65);
+  background: rgba(6, 1, 16, 0.68);
   border-color: rgba(255, 255, 255, 0.06);
 }
 
 .settings-panel .mode-pill {
-  padding: 5px 8px;
-  font-size: clamp(9.5px, 1.12vw, 11px);
+  padding: 4.5px 7px;
+  font-size: clamp(9.5px, 1.1vw, 11px);
   font-weight: 700;
   color: #8c78b3;
 }
 
 .settings-panel .mode-pill.active {
   background: linear-gradient(180deg, rgba(0, 240, 255, 0.22) 0%, rgba(0, 140, 210, 0.16) 100%);
-  border-color: rgba(0, 240, 255, 0.70);
+  border-color: rgba(0, 240, 255, 0.72);
   color: #e6fbff;
   text-shadow: none;
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.16),
-    0 0 8px rgba(0, 240, 255, 0.20);
+    0 0 8px rgba(0, 240, 255, 0.22);
+}
+
+/* Фирменный градиентный акцент для активного режима «Мокрый неон» */
+.settings-panel .mode-pill[data-surface="wet"].active {
+  background: linear-gradient(180deg, rgba(255, 42, 133, 0.34) 0%, rgba(0, 200, 255, 0.22) 100%);
+  border-color: rgba(255, 92, 178, 0.82);
+  color: #fff3fa;
+  text-shadow: 0 0 8px rgba(255, 42, 133, 0.60);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 0 10px rgba(255, 42, 133, 0.34);
 }
 
 /* Неброский выпадающий раздел тестовых настроек */
@@ -393,7 +478,7 @@ canvas {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   margin-top: 2px;
 }
 
@@ -404,9 +489,9 @@ canvas {
   padding: 3px 10px;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 6px;
   color: rgba(184, 163, 224, 0.56);
-  font-size: clamp(10px, 1.15vw, 11px);
+  font-size: clamp(10px, 1.12vw, 11px);
   font-weight: 700;
   letter-spacing: 0.7px;
   text-transform: uppercase;
@@ -423,6 +508,8 @@ canvas {
 
 .dev-settings-arrow {
   display: inline-block;
+  width: 10px;
+  height: 10px;
   font-size: 10px;
   transition: transform 0.16s ease;
 }
@@ -435,12 +522,13 @@ canvas {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .dev-setup-row {
   background: rgba(13, 2, 33, 0.68);
   border-color: rgba(184, 163, 224, 0.24);
+  border-left-color: rgba(184, 163, 224, 0.48);
 }
 
 /* Главная 3D аркадная кнопка СТАРТ / РЕСТАРТ / ПРОДОЛЖИТЬ */
@@ -451,22 +539,27 @@ canvas {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 13px 42px;
+  padding: 12px 42px;
   font-size: clamp(15px, 2.1vw, 21px);
   font-weight: 900;
+  font-style: italic;
   letter-spacing: 2.2px;
   text-transform: uppercase;
   color: #ffffff;
   text-shadow: 0 2px 3px rgba(90, 0, 35, 0.85);
   background: linear-gradient(180deg, #ff5ca1 0%, var(--neon-pink) 48%, #e01468 100%);
   border: 2px solid #ffe066;
-  border-radius: 13px;
+  border-radius: 9px;
   cursor: pointer;
   box-shadow:
     inset 0 2px 1px rgba(255, 255, 255, 0.45),
     0 5px 0 #7a093b,
     0 10px 26px rgba(255, 42, 133, 0.7);
   transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
+}
+
+.arcade-btn .ui-icon {
+  filter: drop-shadow(0 2px 2px rgba(90, 0, 35, 0.75));
 }
 
 /* Композитная GPU-анимация блика через transform без пересчёта Layout (left) */
@@ -518,15 +611,16 @@ canvas {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 13px 26px;
+  padding: 12px 26px;
   font-size: clamp(13px, 1.8vw, 17px);
   font-weight: 900;
+  font-style: italic;
   letter-spacing: 1.5px;
   text-transform: uppercase;
   color: var(--neon-cyan);
   background: linear-gradient(180deg, rgba(22, 10, 52, 0.92) 0%, rgba(11, 2, 30, 0.95) 100%);
   border: 2px solid var(--neon-cyan);
-  border-radius: 13px;
+  border-radius: 9px;
   cursor: pointer;
   box-shadow:
     inset 0 1px 0 rgba(0, 240, 255, 0.35),
@@ -552,7 +646,7 @@ canvas {
 }
 
 .blink-hint {
-  margin-top: 10px;
+  margin-top: 9px;
   font-size: clamp(11px, 1.4vw, 13px);
   font-weight: 700;
   letter-spacing: 1.5px;
@@ -585,8 +679,8 @@ canvas {
   justify-content: center;
   gap: 8px 14px;
   background: rgba(13, 2, 33, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 12px;
+  border: 1px solid rgba(0, 240, 255, 0.22);
+  border-radius: 8px;
   padding: 7px 14px;
   font-size: clamp(11px, 1.35vw, 13px);
   color: #d8c8f0;
@@ -595,7 +689,7 @@ canvas {
 .key-cap {
   display: inline-block;
   padding: 2px 7px;
-  border-radius: 5px;
+  border-radius: 4px;
   background: rgba(255, 255, 255, 0.12);
   border: 1px solid rgba(255, 255, 255, 0.35);
   color: var(--neon-cyan);
@@ -605,16 +699,19 @@ canvas {
 
 .stats-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(120px, 190px));
+  grid-template-columns: repeat(2, minmax(120px, 196px));
   gap: 8px;
   margin-bottom: 16px;
 }
 
+/* Аркадные карточки итогов с неоновой окантовкой и скошенным углом */
 .stat-card {
-  background: rgba(18, 6, 44, 0.85);
-  border: 1.5px solid rgba(0, 240, 255, 0.35);
-  border-radius: 10px;
+  background: linear-gradient(160deg, rgba(22, 7, 52, 0.88) 0%, rgba(12, 3, 30, 0.90) 100%);
+  border: 1.5px solid rgba(0, 240, 255, 0.42);
+  border-top-color: rgba(255, 42, 133, 0.65);
+  border-radius: 6px;
   padding: 8px 10px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
 }
 
 .stat-label {
@@ -628,6 +725,7 @@ canvas {
 .stat-value {
   font-size: clamp(16px, 2.3vw, 23px);
   font-weight: 900;
+  font-style: italic;
   color: #ffffff;
 }
 
@@ -640,10 +738,11 @@ canvas {
   display: inline-block;
   margin-bottom: 10px;
   padding: 4px 14px;
-  border-radius: 20px;
+  border-radius: 4px;
   background: linear-gradient(90deg, var(--neon-amber), var(--neon-pink));
   color: #140326;
   font-weight: 900;
+  font-style: italic;
   font-size: 11px;
   letter-spacing: 1.5px;
   text-transform: uppercase;
@@ -662,12 +761,12 @@ canvas {
   padding: 8px max(14px, env(safe-area-inset-right)) 8px max(14px, env(safe-area-inset-left));
   background: rgba(14, 4, 34, 0.88);
   border: 1.5px solid rgba(0, 240, 255, 0.28);
-  border-radius: 16px;
+  border-radius: 14px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
   touch-action: none;
 }
 
-@media (pointer: coarse), (hover: none), (max-width: 900px) {
+@media (pointer: coarse), (hover: none) {
   #top-bar {
     display: flex;
   }
@@ -698,7 +797,7 @@ canvas {
 .touch-btn {
   width: 68px;
   height: 64px;
-  border-radius: 15px;
+  border-radius: 12px;
   background: linear-gradient(180deg, rgba(34, 14, 72, 0.95) 0%, rgba(16, 5, 38, 0.98) 100%);
   border: 2px solid rgba(0, 240, 255, 0.6);
   color: var(--neon-cyan);
@@ -758,7 +857,7 @@ canvas {
     margin-bottom: 2px;
   }
   .game-title {
-    font-size: clamp(18px, 4.2vw, 26px);
+    font-size: clamp(18px, 4.2vw, 25px);
     margin-bottom: 3px;
   }
   .game-subtitle,
@@ -778,7 +877,7 @@ canvas {
   .setup-row {
     padding: 3px 5px 3px 8px;
     gap: 6px;
-    border-radius: 8px;
+    border-radius: 6px;
   }
   .setup-label {
     font-size: 9px;
@@ -793,22 +892,22 @@ canvas {
     font-size: 9.5px;
   }
   .settings-panel {
-    gap: 4px;
-    margin-bottom: 6px;
+    gap: 3px;
+    margin-bottom: 5px;
   }
   .settings-panel .setup-row {
-    gap: 12px;
-    padding: 3.5px 6px 3.5px 10px;
+    gap: 10px;
+    padding: 3px 6px 3px 9px;
   }
   .settings-panel .setup-label {
-    font-size: 9.5px;
+    font-size: 9px;
   }
   .settings-panel .setup-options {
-    flex: 0 0 156px;
+    flex: 0 0 174px;
   }
   .settings-panel .mode-pill {
     padding: 3px 4px;
-    font-size: 9px;
+    font-size: 8.8px;
   }
   .dev-settings-toggle {
     font-size: 9px;
@@ -817,12 +916,12 @@ canvas {
   .arcade-btn {
     padding: 7px 26px;
     font-size: 13.5px;
-    border-radius: 10px;
+    border-radius: 8px;
   }
   .secondary-btn {
     padding: 7px 16px;
     font-size: 12px;
-    border-radius: 10px;
+    border-radius: 8px;
   }
   .overlay-actions {
     gap: 8px;
@@ -856,7 +955,7 @@ canvas {
   }
   .settings-panel .setup-row {
     gap: 3px;
-    padding: 4px 7px;
+    padding: 3.5px 7px;
   }
   .settings-panel .setup-options {
     flex: 1 1 auto;
@@ -888,5 +987,15 @@ canvas {
   .touch-btn.pedal-brake {
     width: 68px;
     font-size: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .arcade-btn::after {
+    animation: none;
+  }
+  .blink-hint {
+    animation: none;
+    opacity: 0.9;
   }
 }
