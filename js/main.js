@@ -21,11 +21,14 @@ import {
   resetRunState,
   resetPlayerScreenAnchors,
   resetFxQualityScaler,
+  syncRenderProfile,
+  getActiveRenderProfile,
   showBanner,
   clearSkidMarks,
   queryTouchDevice,
   getActiveAspectRatio
 } from './state.js';
+import { invalidateHudCache } from './hud.js';
 import { buildTrack, buildCircuitTrack, applySharpTurnGuardrails } from './track.js';
 import { resetTraffic, resetCircuitRivals, getCircuitGridSlotPose } from './traffic.js';
 import { updateSimulation } from './physics.js';
@@ -44,13 +47,11 @@ loadSavedRecords();
 loadSettings();
 
 const canvas = document.getElementById('gameCanvas');
-canvas.width = state.logicalWidth;
-canvas.height = LOGICAL_HEIGHT;
 // Отключение альфа-канала холста активирует быстрый непрозрачный композитинг на мобильных GPU (Adreno/Mali/Apple)
 const ctx = canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d');
 
 const wrapper = document.getElementById('game-wrapper');
-// На сенсорных экранах отключаем полноэкранный сканлайн-слой .crt-overlay, экономя проход композитора браузера
+// На сенсорных экранах и на профиле Low отключаем полноэкранный сканлайн-слой .crt-overlay, экономя проход композитора
 const crtOverlay = wrapper ? wrapper.querySelector('.crt-overlay') : null;
 const topBar = document.getElementById('top-bar');
 const startScreen = document.getElementById('start-screen');
@@ -123,6 +124,27 @@ let touchRectsDirty = true;
 let resizeRafId = 0;
 
 /**
+ * Синхронизирует фактическое разрешение бэкбуфера канваса с state.renderScale
+ * и отключает полноэкранный CRT-оверлей на сенсорных устройствах и на профиле Low.
+ */
+function applyCanvasBufferSize() {
+  const scale = state.renderScale || 1.0;
+  const targetW = Math.max(240, Math.round(state.logicalWidth * scale));
+  const targetH = Math.max(135, Math.round(LOGICAL_HEIGHT * scale));
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+    invalidateHudCache();
+    needsPausedRedraw = true;
+  }
+
+  if (crtOverlay) {
+    const hideCrt = state.cachedIsTouch || getActiveRenderProfile().tier === 'low';
+    crtOverlay.style.display = hideCrt ? 'none' : '';
+  }
+}
+
+/**
  * Сбрасывает таймеры кадра, фильтр dt и счётчики гистерезиса авто-скейлера при выходе из паузы или старте заезда,
  * чтобы время сборки трассы не вызывало скачок первого кадра или ложное снижение качества графики.
  */
@@ -136,18 +158,19 @@ function resetLoopTiming(now = performance.now()) {
 }
 
 /**
- * Автоматический микро-скейлер детализации Synthwave-эффектов по фактическому FPS.
- * Если FPS держится ниже порога autoScaleLowFps дольше autoScaleHoldSec, плавно снижается
- * дальность отражений, плотность неоновой сетки и число штрихов скорости; при стабильно высоком FPS качество возвращается.
+ * Автоматический микро-скейлер детализации эффектов по фактическому FPS для профилей Low / Medium / High.
+ * При активном пресете Ultra (profile.disableAutoScale === true) полностью отключается.
  */
 function updateFxQualityScaler(sampleSec, measuredFps) {
-  // Не снижаем качество при кратковременных лагах переключения вкладки или фоновой паузе
+  // Не меняем детализацию на профиле Ultra, при фоновой паузе или при лаге переключения вкладки
+  if (getActiveRenderProfile().disableAutoScale) return;
   if (sampleSec <= 0 || sampleSec > 1.2 || document.hidden) return;
 
   const lowThreshold = SYNTHWAVE_CONFIG.autoScaleLowFps;
   const highThreshold = SYNTHWAVE_CONFIG.autoScaleHighFps;
   const holdSec = SYNTHWAVE_CONFIG.autoScaleHoldSec;
   const minQuality = SYNTHWAVE_CONFIG.autoScaleMinQuality;
+  let profileDirty = false;
 
   if (measuredFps < lowThreshold) {
     state.lowFpsDuration += sampleSec;
@@ -156,6 +179,7 @@ function updateFxQualityScaler(sampleSec, measuredFps) {
     if (state.lowFpsDuration >= holdSec) {
       if (state.fxQualityScale > minQuality) {
         state.fxQualityScale = Math.max(minQuality, Math.round((state.fxQualityScale - 0.15) * 100) / 100);
+        profileDirty = true;
       }
       // Оставляем частичный прогресс таймера, чтобы при сохранении просадки следующий шаг сработал быстрее
       state.lowFpsDuration = holdSec * 0.45;
@@ -168,14 +192,22 @@ function updateFxQualityScaler(sampleSec, measuredFps) {
       if (state.highFpsDuration >= holdSec * 1.6) {
         state.fxQualityScale = Math.min(1.0, Math.round((state.fxQualityScale + 0.10) * 100) / 100);
         state.highFpsDuration = 0;
+        profileDirty = true;
       }
     } else {
       state.highFpsDuration = 0;
     }
   } else {
-    // Зона гистерезиса (48..56 FPS): мягко сбрасываем оба таймера, исключая «качели» качества
+    // Зона гистерезиса (46..56 FPS): мягко сбрасываем таймеры, исключая «качели» качества
     state.lowFpsDuration = Math.max(0, state.lowFpsDuration - sampleSec * 0.6);
     state.highFpsDuration = Math.max(0, state.highFpsDuration - sampleSec * 0.6);
+  }
+
+  if (profileDirty) {
+    const scaleChanged = syncRenderProfile();
+    if (scaleChanged || crtOverlay) {
+      applyCanvasBufferSize();
+    }
   }
 }
 
@@ -325,6 +357,7 @@ function isSettingsOpen() {
 
 function syncSettingsUI() {
   const langVal = getLang();
+  const qualityVal = state.settings.graphicsQuality || GAME_CONFIG.settings.graphicsQuality;
   const particlesVal = state.settings.particlesEnabled ? 'on' : 'off';
   const surfaceVal = state.settings.roadSurface === 'dry' ? 'dry' : 'wet';
   const soundVal = audio.muted ? 'off' : 'on';
@@ -332,6 +365,9 @@ function syncSettingsUI() {
 
   document.querySelectorAll('#settings-lang-group .mode-pill').forEach((b) => {
     setPillActive(b, b.dataset.lang === langVal);
+  });
+  document.querySelectorAll('#settings-quality-group .mode-pill').forEach((b) => {
+    setPillActive(b, b.dataset.quality === qualityVal);
   });
   document.querySelectorAll('#settings-particles-group .mode-pill').forEach((b) => {
     setPillActive(b, b.dataset.particles === particlesVal);
@@ -361,6 +397,7 @@ function syncSettingsUI() {
     if (mobileMuteLabel) mobileMuteLabel.textContent = label;
     else mobileMuteBtn.textContent = label;
   }
+  invalidateHudCache();
   needsPausedRedraw = true;
 }
 
@@ -438,7 +475,7 @@ function updateStartSubtitle() {
 }
 
 /**
- * Пересчёт размеров игрового окна и кэша координат тач-панели
+ * Пересчёт размеров игрового окна, физического бэкбуфера канваса и кэша координат тач-панели
  */
 function resizeCanvas() {
   if (resizeRafId !== 0) {
@@ -448,24 +485,15 @@ function resizeCanvas() {
 
   state.cachedIsTouch = queryTouchDevice();
 
-  // На сенсорных устройствах убираем DOM-оверлей ЭЛТ-полос поверх канваса для снижения нагрузки на композитор
-  if (crtOverlay) {
-    crtOverlay.style.display = state.cachedIsTouch ? 'none' : '';
-  }
-
   const aspect = getActiveAspectRatio();
   const targetLogicalWidth = Math.round(LOGICAL_HEIGHT * aspect);
-  if (
-    state.aspectRatio !== aspect ||
-    state.logicalWidth !== targetLogicalWidth ||
-    canvas.width !== targetLogicalWidth
-  ) {
+  if (state.aspectRatio !== aspect || state.logicalWidth !== targetLogicalWidth) {
     state.aspectRatio = aspect;
     state.logicalWidth = targetLogicalWidth;
-    canvas.width = state.logicalWidth;
-    canvas.height = LOGICAL_HEIGHT;
     resetPlayerScreenAnchors();
   }
+
+  applyCanvasBufferSize();
 
   const pad = 12;
   const vv = window.visualViewport;
@@ -508,6 +536,7 @@ function resizeCanvas() {
   }
 
   refreshTouchButtonRects();
+  invalidateHudCache();
   needsPausedRedraw = true;
 }
 
@@ -553,6 +582,8 @@ function startGame() {
   loadSavedRecords();
   resetRunState();
   resetFxQualityScaler();
+  applyCanvasBufferSize();
+  invalidateHudCache();
 
   state.gameState = STATE.PLAYING;
   needsPausedRedraw = false;
@@ -732,6 +763,8 @@ function returnToMenu() {
   clearInputs(false);
   resetRunState();
   resetFxQualityScaler();
+  applyCanvasBufferSize();
+  invalidateHudCache();
 
   state.gameState = STATE.TITLE;
   needsPausedRedraw = false;
@@ -799,6 +832,18 @@ bindPillGroup('#settings-lang-group', 'lang', (val) => {
   resizeCanvas();
 });
 
+bindPillGroup('#settings-quality-group', 'quality', (val) => {
+  const nextQuality =
+    val === 'low' || val === 'medium' || val === 'high' || val === 'ultra' ? val : 'high';
+  if (nextQuality === state.settings.graphicsQuality) return;
+  state.settings.graphicsQuality = nextQuality;
+  resetFxQualityScaler();
+  applyCanvasBufferSize();
+  saveSettings();
+  syncSettingsUI();
+  resetLoopTiming();
+});
+
 bindPillGroup('#settings-particles-group', 'particles', (val) => {
   state.settings.particlesEnabled = val === 'on';
   if (!state.settings.particlesEnabled) {
@@ -811,6 +856,7 @@ bindPillGroup('#settings-particles-group', 'particles', (val) => {
 bindPillGroup('#settings-light-group', 'light', (val) => {
   state.settings.lightStyle = val === 'soft' ? 'soft' : 'hard';
   resetFxQualityScaler();
+  applyCanvasBufferSize();
   saveSettings();
   syncSettingsUI();
 });
@@ -818,6 +864,7 @@ bindPillGroup('#settings-light-group', 'light', (val) => {
 bindPillGroup('#settings-surface-group', 'surface', (val) => {
   state.settings.roadSurface = val === 'dry' ? 'dry' : 'wet';
   resetFxQualityScaler();
+  applyCanvasBufferSize();
   saveSettings();
   syncSettingsUI();
 });
@@ -1091,6 +1138,7 @@ function gameLoop(now) {
 
 // Инициализация при запуске (без вызова audio.init() до первого пользовательского жеста)
 audio.muted = !state.settings.soundEnabled;
+syncRenderProfile();
 applyDomTranslations();
 syncSetupButtonsWithConfig();
 syncSettingsUI();

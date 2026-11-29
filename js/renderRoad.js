@@ -18,7 +18,7 @@ import {
   SYNTHWAVE_CONFIG
 } from './config.js';
 import { MathUtil } from './utils.js';
-import { state, findSegment, getSunX, isWetRoadActive } from './state.js';
+import { state, findSegment, getSunX, isWetRoadActive, getActiveRenderProfile } from './state.js';
 import {
   MIN_SPRITE_CAM_Z,
   MIN_CAR_CAM_Z,
@@ -49,6 +49,28 @@ const WHEEL_SIDES = Object.freeze([-WHEEL_TRACK_OFFSET, WHEEL_TRACK_OFFSET]);
 const GRID_LONG_OFFSETS = Object.freeze([1.62, 2.48, 3.75, 5.4]);
 // Симметричные продольные линии тротуарной сетки в городском кольцевом режиме
 const GRID_CITY_OFFSETS = Object.freeze([1.56, 2.15]);
+
+// Предрасчитанные цвета полос неоновой сетки (0 строковых аллокаций в кадре)
+const GRID_CIRCUIT_WET_COLORS = Object.freeze([
+  'rgba(0, 240, 255, 0.164)',
+  'rgba(0, 240, 255, 0.101)',
+  'rgba(0, 240, 255, 0.047)'
+]);
+const GRID_CIRCUIT_DRY_COLORS = Object.freeze([
+  'rgba(0, 240, 255, 0.128)',
+  'rgba(0, 240, 255, 0.079)',
+  'rgba(0, 240, 255, 0.036)'
+]);
+const GRID_HIGHWAY_WET_COLORS = Object.freeze([
+  'rgba(255, 42, 133, 0.210)',
+  'rgba(255, 42, 133, 0.130)',
+  'rgba(255, 42, 133, 0.060)'
+]);
+const GRID_HIGHWAY_DRY_COLORS = Object.freeze([
+  'rgba(255, 42, 133, 0.164)',
+  'rgba(255, 42, 133, 0.101)',
+  'rgba(255, 42, 133, 0.047)'
+]);
 
 // Параметры прибрежной полосы и пляжа слева от трассы
 const BEACH_START_NORM = 1.38;
@@ -99,12 +121,16 @@ const OCEAN_FOAM_LUT = Object.freeze(
   Array.from({ length: 16 }, (_, i) => `rgba(176, 248, 255, ${(i * 0.044).toFixed(3)})`)
 );
 
-// Слои мягкого конуса фар игрока (используют единый кэшированный градиент без ежекадровых аллокаций)
-const SOFT_HEADLIGHT_LAYERS = Object.freeze([
+// Слои мягкого конуса фар игрока (полный 4-слойный для High и облегчённый 2-слойный для Medium/Low)
+const SOFT_HEADLIGHT_LAYERS_HIGH = Object.freeze([
   Object.freeze({ startMult: 1.55, spreadMult: 1.65, alpha: 0.22 }),
   Object.freeze({ startMult: 1.25, spreadMult: 1.28, alpha: 0.27 }),
   Object.freeze({ startMult: 0.96, spreadMult: 0.94, alpha: 0.32 }),
   Object.freeze({ startMult: 0.65, spreadMult: 0.56, alpha: 0.34 })
+]);
+const SOFT_HEADLIGHT_LAYERS_FAST = Object.freeze([
+  Object.freeze({ startMult: 1.48, spreadMult: 1.54, alpha: 0.44 }),
+  Object.freeze({ startMult: 0.84, spreadMult: 0.80, alpha: 0.56 })
 ]);
 
 // Кэшированный градиент лучей фар
@@ -134,10 +160,32 @@ const _coastBounds = {
 };
 
 /**
- * Отрисовка трапеции дорожной разметки с перспективным нахлёстом вверх (1 px) на непрерывных стыках сегментов.
- * Полностью перекрывает антиалиасинговый шов от тёмного асфальта ближнего сегмента без поперечных серых полос.
+ * Добавляет подпуть непрозрачного полигона с 0.55 px нижним перекрытием в текущий открытый path
  */
-function renderRoadMarking(ctx, x1, y1, x2, y2, x3, y3, x4, y4, color, extendTop) {
+function tracePolygon(ctx, x1, y1, x2, y2, x3, y3, x4, y4) {
+  ctx.moveTo(x1, y1 + 0.55);
+  ctx.lineTo(x2, y2 + 0.55);
+  ctx.lineTo(x3, y3);
+  ctx.lineTo(x4, y4);
+  ctx.closePath();
+}
+
+/**
+ * Добавляет точный четырёхугольник без перекрытия в текущий открытый path (для полупрозрачных батчей)
+ */
+function traceQuad(ctx, x1, y1, x2, y2, x3, y3, x4, y4) {
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.lineTo(x3, y3);
+  ctx.lineTo(x4, y4);
+  ctx.closePath();
+}
+
+/**
+ * Добавляет трапецию дорожной разметки в текущий открытый path с перспективным нахлёстом вверх (1 px)
+ * на непрерывных стыках сегментов для устранения антиалиасинговых швов.
+ */
+function traceRoadMarking(ctx, x1, y1, x2, y2, x3, y3, x4, y4, extendTop) {
   const by1 = y1 + 0.55;
   const by2 = y2 + 0.55;
   let tx3 = x3;
@@ -161,14 +209,11 @@ function renderRoadMarking(ctx, x1, y1, x2, y2, x3, y3, x4, y4, color, extendTop
     }
   }
 
-  ctx.fillStyle = color;
-  ctx.beginPath();
   ctx.moveTo(x1, by1);
   ctx.lineTo(x2, by2);
   ctx.lineTo(tx3, ty3);
   ctx.lineTo(tx4, ty4);
   ctx.closePath();
-  ctx.fill();
 }
 
 /**
@@ -188,10 +233,21 @@ function renderSlopedQuad(ctx, x1, y1, x2, y2, x3, y3, x4, y4, color) {
 }
 
 /**
+ * Вычисляет итоговую плотность дымки горизонта с учётом активной дальности прорисовки profile.drawDistance
+ */
+function computeEffectiveFog(distIndex, fogAlpha, activeDrawDist) {
+  const farFogStart = activeDrawDist * 0.68;
+  const farBoost = distIndex > farFogStart
+    ? Math.pow(MathUtil.clamp((distIndex - farFogStart) / Math.max(1, activeDrawDist - farFogStart), 0, 1), 1.6) * 0.78
+    : 0;
+  return Math.min(0.86, Math.max(fogAlpha, farBoost));
+}
+
+/**
  * Отрисовка прибрежного откоса (спускающегося с высоты холма до ровного уровня моря) и пены прибоя.
  * Заполняет переиспользуемый _coastBounds точными вершинами берега для наложения дымки без выхода на океан.
  */
-function renderCoastalSlopeAndFoam(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2) {
+function renderCoastalSlopeAndFoam(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2, profile) {
   const seaLevelY = getTrackSeaLevelY();
   const camWorldY = seg.p1.world.y - seg.p1.camera.y;
   const seaCamY = seaLevelY - camWorldY;
@@ -227,7 +283,9 @@ function renderCoastalSlopeAndFoam(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2) 
     const upperCol = isDark ? COAST_UPPER_DARK_LUT[lutIdx] : COAST_UPPER_LIGHT_LUT[lutIdx];
     const lowerCol = isDark ? COAST_LOWER_DARK_LUT[lutIdx] : COAST_LOWER_LIGHT_LUT[lutIdx];
 
-    if (cliffBlend > 0.06 && (seaY1 > y1 + 1.0 || seaY2 > y2 + 1.0)) {
+    // На профиле Low и вдали объединяем двухтоновый утёс в один быстрый полигон (в 2× меньше draw calls)
+    const splitCliff = profile.tier !== 'low' && w1 >= 14 && cliffBlend > 0.06 && (seaY1 > y1 + 1.0 || seaY2 > y2 + 1.0);
+    if (splitCliff) {
       const midX1 = MathUtil.lerp(wetEdgeX1, shoreX1, 0.62);
       const midY1 = MathUtil.lerp(y1, seaY1, 0.62);
       const midX2 = MathUtil.lerp(wetEdgeX2, shoreX2, 0.62);
@@ -236,15 +294,19 @@ function renderCoastalSlopeAndFoam(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2) 
       renderSlopedQuad(ctx, shoreX1, seaY1, midX1 + 0.8, midY1, midX2 + 0.8, midY2, shoreX2, seaY2, lowerCol);
       renderSlopedQuad(ctx, midX1, midY1, wetEdgeX1 + 1, y1, wetEdgeX2 + 1, y2, midX2, midY2, upperCol);
     } else {
-      renderSlopedQuad(ctx, shoreX1, seaY1, wetEdgeX1 + 1, y1, wetEdgeX2 + 1, y2, shoreX2, seaY2, upperCol);
+      renderSlopedQuad(ctx, shoreX1, seaY1, wetEdgeX1 + 1, y1, wetEdgeX2 + 1, y2, shoreX2, seaY2, cliffBlend > 0.35 ? lowerCol : upperCol);
     }
 
-    // Анимированная пена прибоя (fillQuad без +0.55px нахлёста, чтобы не было тёмных швов между сегментами)
+    // Анимированная пена прибоя (отключается на профиле Low для экономии draw calls)
     const maxShoreX = Math.max(shoreX1, shoreX2);
-    if (maxShoreX > -48 && distIndex < 150 && w1 >= 4) {
+    const foamMaxDist = Math.min(150, Math.round((profile.drawDistance || DRAW_DISTANCE) * 0.55));
+    if (profile.enableCoastalFoam && maxShoreX > -48 && distIndex < foamMaxDist && w1 >= 5) {
       const waveTime = state.animClockMs * 0.0022;
-      const swayFade = MathUtil.clamp(1 - distIndex / 140, 0, 1);
-      const foamFade = distIndex > 95 ? MathUtil.clamp((150 - distIndex) / 55, 0, 1) : 1.0;
+      const swayFade = MathUtil.clamp(1 - distIndex / Math.max(1, foamMaxDist), 0, 1);
+      const foamFadeStart = foamMaxDist * 0.64;
+      const foamFade = distIndex > foamFadeStart
+        ? MathUtil.clamp((foamMaxDist - distIndex) / Math.max(1, foamMaxDist - foamFadeStart), 0, 1)
+        : 1.0;
       const foamPulse1 = 0.08 + 0.036 * Math.sin(seg.index * 0.55 - waveTime * 2.4) * swayFade;
       const foamPulse2 = 0.08 + 0.036 * Math.sin((seg.index + 1) * 0.55 - waveTime * 2.4) * swayFade;
       const foamW1 = Math.max(1.2, w1 * foamPulse1);
@@ -276,7 +338,7 @@ function renderCoastalSlopeAndFoam(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2) 
  * Отрисовка левой береговой зоны суши сегмента (откос к уровню моря, сухой пляж и узкая обочина).
  * Сам океан рисуется отдельно как ровная плоскость в renderBackdrop.js и не деформируется на холмах.
  */
-function renderCoastalLeftSlice(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2, leftShoulderInner) {
+function renderCoastalLeftSlice(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2, leftShoulderInner, profile) {
   const beachStartX1 = x1 - w1 * BEACH_START_NORM;
   const beachStartX2 = x2 - w2 * BEACH_START_NORM;
   const wetEdgeX1 = x1 - w1 * BEACH_WET_NORM;
@@ -285,7 +347,7 @@ function renderCoastalLeftSlice(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2, lef
   const isDark = Boolean(seg.color.isDark);
 
   // 1. Прибрежный откос к ровному уровню моря и пена прибоя
-  const bounds = renderCoastalSlopeAndFoam(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2);
+  const bounds = renderCoastalSlopeAndFoam(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2, profile);
 
   // 2. Зона сухого пляжного песка между обочиной трассы и бровкой берега
   if (Math.max(beachStartX1, beachStartX2) > -48) {
@@ -330,29 +392,35 @@ export function renderCoastalBackface(ctx, seg, distIndex = 0, fogAlpha = 0) {
   const w2 = seg.p2.screen.w;
   if (w1 < 1.0 || w2 < 0.4) return;
 
+  const profile = getActiveRenderProfile();
   const shW1 = w1 * SHOULDER_OUTER_NORM;
   const shW2 = w2 * SHOULDER_OUTER_NORM;
   const leftShoulderInner = Math.max(x1 - shW1, x2 - shW2);
 
-  const b = renderCoastalLeftSlice(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2, leftShoulderInner);
+  const b = renderCoastalLeftSlice(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2, leftShoulderInner, profile);
 
-  // Точный полигональный туман строго по граням берега и пляжа (ни один пиксель дымки не заходит на воду)
-  const farBoost = distIndex > 205
-    ? Math.pow(MathUtil.clamp((distIndex - 205) / (DRAW_DISTANCE - 205), 0, 1), 1.6) * 0.78
-    : 0;
-  const effectiveFog = Math.min(0.86, Math.max(fogAlpha, farBoost));
+  // Точный полигональный туман строго по граням берега и пляжа (оба полигона в одном draw call)
+  const activeDrawDist = profile.drawDistance || DRAW_DISTANCE;
+  const effectiveFog = computeEffectiveFog(distIndex, fogAlpha, activeDrawDist);
   if (effectiveFog > 0.01) {
-    const fogColor = FOG_COLOR_CACHE[MathUtil.clamp(Math.round(effectiveFog * 100), 1, 100)];
-    fillQuad(ctx, b.shoreX1, b.seaY1, b.wetX1, y1, b.wetX2, y2, b.shoreX2, b.seaY2, fogColor);
-    fillQuad(ctx, b.wetX1, y1, x1 - shW1 + 1, y1, x2 - shW2 + 1, y2, b.wetX2, y2, fogColor);
+    ctx.fillStyle = FOG_COLOR_CACHE[MathUtil.clamp(Math.round(effectiveFog * 100), 1, 100)];
+    ctx.beginPath();
+    traceQuad(ctx, b.shoreX1, b.seaY1, b.wetX1, y1, b.wetX2, y2, b.shoreX2, b.seaY2);
+    traceQuad(ctx, b.wetX1, y1, x1 - shW1 + 1, y1, x2 - shW2 + 1, y2, b.wetX2, y2);
+    ctx.fill();
   }
 }
 
 /**
- * Отрисовка одного сегмента дорожного полотна (чистая краевая разметка и спокойная асфальтовая обочина без поребрика)
+ * Отрисовка одного сегмента дорожного полотна (с батчингом одноцветных элементов и адаптивным LOD)
  */
 export function renderSegment(ctx, seg, distIndex = 0, fogAlpha = 0) {
   const LOGICAL_WIDTH = state.logicalWidth;
+  const profile = getActiveRenderProfile();
+  const activeDrawDist = profile.drawDistance || DRAW_DISTANCE;
+  const detailMaxDist = profile.roadDetailMaxDist || 120;
+  const isLowTier = profile.tier === 'low';
+
   const x1 = seg.p1.screen.x;
   const y1 = seg.p1.screen.y;
   const w1 = seg.p1.screen.w;
@@ -383,23 +451,29 @@ export function renderSegment(ctx, seg, distIndex = 0, fogAlpha = 0) {
       ctx.fillRect(-48, y2 - 0.5, LOGICAL_WIDTH + 96, sliceH + 0.55);
     }
 
-    // Затемнённая прифасадная полоса за краем тротуара (±2.18) для чёткой посадки 3D-высоток
-    if (w1 >= 6) {
-      const lotColor = seg.color.isDark ? '#0d071c' : '#120a26';
+    // Затемнённая прифасадная полоса за краем тротуара (±2.18) — обе стороны одним draw call
+    if (w1 >= (isLowTier ? 12 : 6)) {
       const leftLotX1 = x1 - w1 * 2.18;
       const leftLotX2 = x2 - w2 * 2.18;
-      if (Math.max(leftLotX1, leftLotX2) > -48) {
-        renderPolygon(ctx, -48, y1, leftLotX1, y1, leftLotX2, y2, -48, y2, lotColor);
-      }
       const rightLotX1 = x1 + w1 * 2.18;
       const rightLotX2 = x2 + w2 * 2.18;
-      if (Math.min(rightLotX1, rightLotX2) < LOGICAL_WIDTH + 48) {
-        renderPolygon(ctx, rightLotX1, y1, LOGICAL_WIDTH + 48, y1, LOGICAL_WIDTH + 48, y2, rightLotX2, y2, lotColor);
+      const drawLeftLot = Math.max(leftLotX1, leftLotX2) > -48;
+      const drawRightLot = Math.min(rightLotX1, rightLotX2) < LOGICAL_WIDTH + 48;
+      if (drawLeftLot || drawRightLot) {
+        ctx.fillStyle = seg.color.isDark ? '#0d071c' : '#120a26';
+        ctx.beginPath();
+        if (drawLeftLot) {
+          tracePolygon(ctx, -48, y1, leftLotX1, y1, leftLotX2, y2, -48, y2);
+        }
+        if (drawRightLot) {
+          tracePolygon(ctx, rightLotX1, y1, LOGICAL_WIDTH + 48, y1, LOGICAL_WIDTH + 48, y2, rightLotX2, y2);
+        }
+        ctx.fill();
       }
     }
   } else {
     // Шоссе: слева — пляж и береговой склон к ровному уровню моря, справа — суша с неоновой сеткой
-    coastBounds = renderCoastalLeftSlice(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2, leftShoulderInner);
+    coastBounds = renderCoastalLeftSlice(ctx, seg, distIndex, x1, y1, w1, x2, y2, w2, leftShoulderInner, profile);
 
     ctx.fillStyle = seg.color.grass;
     if (rightShoulderInner - 1 < LOGICAL_WIDTH + 48) {
@@ -408,105 +482,131 @@ export function renderSegment(ctx, seg, distIndex = 0, fogAlpha = 0) {
     }
   }
 
-  // Асфальтовая обочина за краевой разметкой (±1.00 .. ±1.14 * w) — спокойный тёмный асфальт без мигающего поребрика
+  // Асфальтовая обочина за краевой разметкой (±1.00 .. ±1.14 * w)
   const shoulderFill = isWet
     ? (seg.color.wetShoulder || (seg.color.isDark ? '#0c0e1d' : '#111428'))
     : (seg.color.shoulder || (seg.color.isDark ? '#111324' : '#16192e'));
-  renderPolygon(ctx, x1 - shW1, y1, x1 + shW1, y1, x2 + shW2, y2, x2 - shW2, y2, shoulderFill);
+  if (!isLowTier || w1 >= 10) {
+    renderPolygon(ctx, x1 - shW1, y1, x1 + shW1, y1, x2 + shW2, y2, x2 - shW2, y2, shoulderFill);
+  }
 
-  // Основная проезжая часть (±1.00 * w)
+  // Основная проезжая часть (±1.00 * w; на Low вдали расширяем на ширину обочины за 1 draw call)
   const roadFill = isWet ? (seg.color.wetRoad || seg.color.road) : seg.color.road;
-  renderPolygon(ctx, x1 - w1, y1, x1 + w1, y1, x2 + w2, y2, x2 - w2, y2, roadFill);
+  if (isLowTier && w1 < 10) {
+    renderPolygon(ctx, x1 - shW1, y1, x1 + shW1, y1, x2 + shW2, y2, x2 - shW2, y2, roadFill);
+  } else {
+    renderPolygon(ctx, x1 - w1, y1, x1 + w1, y1, x2 + w2, y2, x2 - w2, y2, roadFill);
+  }
 
-  // Глянец неба на дальних участках мокрого асфальта (на шоссе — закатный, в кольце — холодный ночной)
-  if (isWet && distIndex >= 36 && distIndex < 175 && sliceH >= 0.45) {
-    const sheenT = distIndex < 88
-      ? (distIndex - 36) / 52
-      : MathUtil.clamp((175 - distIndex) / 87, 0, 1);
-    const sheenIdx = MathUtil.clamp(Math.round(sheenT * (isCircuit ? 8 : 10)), 0, 16);
-    if (sheenIdx > 0) {
-      const sheenColor = isCircuit ? WET_NIGHT_SHEEN_CACHE[sheenIdx] : WET_SKY_SHEEN_CACHE[sheenIdx];
-      fillQuad(ctx, x1 - w1, y1, x1 + w1, y1, x2 + w2, y2, x2 - w2, y2, sheenColor);
+  // Глянец неба на дальних участках мокрого асфальта (окно масштабируется под activeDrawDist)
+  const minWetSliceH = isLowTier ? 1.15 : 0.45;
+  if (isWet && sliceH >= minWetSliceH) {
+    const sheenStart = Math.round(activeDrawDist * 0.12);
+    const sheenPeak = Math.round(activeDrawDist * 0.29);
+    const sheenEnd = Math.round(activeDrawDist * 0.58);
+    if (distIndex >= sheenStart && distIndex < sheenEnd) {
+      const sheenT = distIndex < sheenPeak
+        ? (distIndex - sheenStart) / Math.max(1, sheenPeak - sheenStart)
+        : MathUtil.clamp((sheenEnd - distIndex) / Math.max(1, sheenEnd - sheenPeak), 0, 1);
+      const sheenIdx = MathUtil.clamp(Math.round(sheenT * (isCircuit ? 8 : 10)), 0, 16);
+      if (sheenIdx > 0) {
+        const sheenColor = isCircuit ? WET_NIGHT_SHEEN_CACHE[sheenIdx] : WET_SKY_SHEEN_CACHE[sheenIdx];
+        fillQuad(ctx, x1 - w1, y1, x1 + w1, y1, x2 + w2, y2, x2 - w2, y2, sheenColor);
+      }
     }
   }
 
-  // Гладкий мягкий отсвет закатного солнца на мокром асфальте (только на закатном шоссе; в ночном городе не рисуется)
-  if (!isCircuit && isWet && distIndex >= 8 && distIndex < 165 && sliceH >= 0.65) {
-    const sunX = getSunX();
-    const nearFade = distIndex < 28 ? (distIndex - 8) / 20 : 1.0;
-    const farFade = distIndex > 110 ? MathUtil.clamp((165 - distIndex) / 55, 0, 1) : 1.0;
-    const roadSunOffset = Math.abs(sunX - x1) / Math.max(24, w1 * 1.45);
-    const alignFade = MathUtil.clamp(1.15 - roadSunOffset * 0.55, 0, 1);
-    const distFade = nearFade * farFade * alignFade;
+  // Гладкий мягкий отсвет закатного солнца на мокром асфальте (только на закатном шоссе)
+  if (!isCircuit && isWet && sliceH >= (isLowTier ? 1.25 : 0.65)) {
+    const glareStart = 8;
+    const glareEnd = Math.round(activeDrawDist * 0.55);
+    if (distIndex >= glareStart && distIndex < glareEnd) {
+      const sunX = getSunX();
+      const glareFadeStart = Math.round(activeDrawDist * 0.36);
+      const nearFade = distIndex < 28 ? (distIndex - glareStart) / 20 : 1.0;
+      const farFade = distIndex > glareFadeStart
+        ? MathUtil.clamp((glareEnd - distIndex) / Math.max(1, glareEnd - glareFadeStart), 0, 1)
+        : 1.0;
+      const roadSunOffset = Math.abs(sunX - x1) / Math.max(24, w1 * 1.45);
+      const alignFade = MathUtil.clamp(1.15 - roadSunOffset * 0.55, 0, 1);
+      const distFade = nearFade * farFade * alignFade;
 
-    if (distFade > 0.05) {
-      const minRoad1 = x1 - w1 * 0.94;
-      const maxRoad1 = x1 + w1 * 0.94;
-      const minRoad2 = x2 - w2 * 0.94;
-      const maxRoad2 = x2 + w2 * 0.94;
+      if (distFade > 0.05) {
+        const minRoad1 = x1 - w1 * 0.94;
+        const maxRoad1 = x1 + w1 * 0.94;
+        const minRoad2 = x2 - w2 * 0.94;
+        const maxRoad2 = x2 + w2 * 0.94;
 
-      // Широкий мягкий розовый отсвет
-      const outerHalf1 = w1 * 0.30;
-      const outerHalf2 = w2 * 0.30;
-      const ol1 = MathUtil.clamp(sunX - outerHalf1, minRoad1, maxRoad1);
-      const or1 = MathUtil.clamp(sunX + outerHalf1, minRoad1, maxRoad1);
-      const ol2 = MathUtil.clamp(sunX - outerHalf2, minRoad2, maxRoad2);
-      const or2 = MathUtil.clamp(sunX + outerHalf2, minRoad2, maxRoad2);
+        // Широкий мягкий розовый отсвет
+        const outerHalf1 = w1 * 0.30;
+        const outerHalf2 = w2 * 0.30;
+        const ol1 = MathUtil.clamp(sunX - outerHalf1, minRoad1, maxRoad1);
+        const or1 = MathUtil.clamp(sunX + outerHalf1, minRoad1, maxRoad1);
+        const ol2 = MathUtil.clamp(sunX - outerHalf2, minRoad2, maxRoad2);
+        const or2 = MathUtil.clamp(sunX + outerHalf2, minRoad2, maxRoad2);
 
-      if (or1 - ol1 > 1.2 && or2 - ol2 > 0.8) {
-        const outerIdx = MathUtil.clamp(Math.round(7.5 * distFade), 0, 16);
-        if (outerIdx > 0) {
-          fillQuad(ctx, ol1, y1, or1, y1, or2, y2, ol2, y2, WET_SUN_GLARE_CACHE[outerIdx]);
-        }
+        if (or1 - ol1 > 1.2 && or2 - ol2 > 0.8) {
+          const outerIdx = MathUtil.clamp(Math.round(7.5 * distFade), 0, 16);
+          if (outerIdx > 0) {
+            fillQuad(ctx, ol1, y1, or1, y1, or2, y2, ol2, y2, WET_SUN_GLARE_CACHE[outerIdx]);
+          }
 
-        // Тёплое золотистое ядро дорожки солнца
-        const innerHalf1 = w1 * 0.12;
-        const innerHalf2 = w2 * 0.12;
-        const il1 = MathUtil.clamp(sunX - innerHalf1, minRoad1, maxRoad1);
-        const ir1 = MathUtil.clamp(sunX + innerHalf1, minRoad1, maxRoad1);
-        const il2 = MathUtil.clamp(sunX - innerHalf2, minRoad2, maxRoad2);
-        const ir2 = MathUtil.clamp(sunX + innerHalf2, minRoad2, maxRoad2);
-        if (ir1 - il1 > 1.0 && ir2 - il2 > 0.6) {
-          const innerIdx = MathUtil.clamp(Math.round(8.5 * distFade), 0, 16);
-          if (innerIdx > 0) {
-            fillQuad(ctx, il1, y1, ir1, y1, ir2, y2, il2, y2, WET_SUN_CORE_CACHE[innerIdx]);
+          // Тёплое золотистое ядро дорожки солнца (пропускается на Low для снижения овердроу)
+          if (!isLowTier) {
+            const innerHalf1 = w1 * 0.12;
+            const innerHalf2 = w2 * 0.12;
+            const il1 = MathUtil.clamp(sunX - innerHalf1, minRoad1, maxRoad1);
+            const ir1 = MathUtil.clamp(sunX + innerHalf1, minRoad1, maxRoad1);
+            const il2 = MathUtil.clamp(sunX - innerHalf2, minRoad2, maxRoad2);
+            const ir2 = MathUtil.clamp(sunX + innerHalf2, minRoad2, maxRoad2);
+            if (ir1 - il1 > 1.0 && ir2 - il2 > 0.6) {
+              const innerIdx = MathUtil.clamp(Math.round(8.5 * distFade), 0, 16);
+              if (innerIdx > 0) {
+                fillQuad(ctx, il1, y1, ir1, y1, ir2, y2, il2, y2, WET_SUN_CORE_CACHE[innerIdx]);
+              }
+            }
           }
         }
       }
     }
   }
 
-  // LOD накатанной колеи (fillQuad без нахлёста — 0 поперечных швов на полупрозрачном слое)
-  if (distIndex < 95 && sliceH >= 0.6) {
-    const grooveFade = distIndex <= 60 ? 1 : (95 - distIndex) / 35;
+  // Пакетный LOD накатанной колеи (все 2..4 полосы за один draw call; отключается на Low)
+  const grooveMaxDist = Math.min(95, detailMaxDist);
+  if (profile.enableGrooves && distIndex < grooveMaxDist && sliceH >= 0.6) {
+    const grooveFadeStart = grooveMaxDist * 0.63;
+    const grooveFade = distIndex <= grooveFadeStart
+      ? 1
+      : (grooveMaxDist - distIndex) / Math.max(1, grooveMaxDist - grooveFadeStart);
     const maxGrooveIdx = isWet ? 22 : 16;
     const grooveAlphaIdx = Math.round(maxGrooveIdx * grooveFade);
     if (grooveAlphaIdx > 0) {
-      const grooveColor = GROOVE_COLOR_CACHE[grooveAlphaIdx];
       const grooveCenters = state.gameMode === 'oncoming'
         ? GROOVES_ONCOMING
-        : (state.gameMode === 'circuit' ? GROOVES_CIRCUIT : GROOVES_ONEWAY);
+        : (isCircuit ? GROOVES_CIRCUIT : GROOVES_ONEWAY);
       const gw1 = w1 * 0.13;
       const gw2 = w2 * 0.13;
+      ctx.fillStyle = GROOVE_COLOR_CACHE[grooveAlphaIdx];
+      ctx.beginPath();
       for (let g = 0; g < grooveCenters.length; g++) {
         const gc = grooveCenters[g];
-        fillQuad(
+        traceQuad(
           ctx,
           x1 + w1 * gc - gw1, y1,
           x1 + w1 * gc + gw1, y1,
           x2 + w2 * gc + gw2, y2,
-          x2 + w2 * gc - gw2, y2,
-          grooveColor
+          x2 + w2 * gc - gw2, y2
         );
       }
+      ctx.fill();
     }
   }
 
-  // Чёткие сплошные краевые линии разметки между проезжей частью (±1.00 * w) и асфальтовой обочиной
+  // Чёткие сплошные краевые линии разметки (левая и правая в одном draw call)
   const segments = state.segments;
   const nextSeg = segments.length > 0 ? segments[(seg.index + 1) % segments.length] : null;
   const canExtendSolidUp = Boolean(
-    distIndex < DRAW_DISTANCE - 1 &&
+    distIndex < activeDrawDist - 1 &&
     nextSeg &&
     nextSeg.projectedFrame === state.frameCounter &&
     nextSeg.p2.screen.y < nextSeg.p1.screen.y &&
@@ -514,66 +614,113 @@ export function renderSegment(ctx, seg, distIndex = 0, fogAlpha = 0) {
     !nextSeg.isCheckpoint
   );
 
-  if (w1 >= 8) {
+  const edgeMinW = isLowTier ? 14 : 8;
+  if (w1 >= edgeMinW) {
     const edgeW1 = Math.max(0.65, w1 * 0.028);
     const edgeW2 = Math.max(0.55, w2 * 0.028);
-    renderRoadMarking(ctx, x1 - w1, y1, x1 - w1 + edgeW1, y1, x2 - w2 + edgeW2, y2, x2 - w2, y2, seg.color.edge, canExtendSolidUp);
-    renderRoadMarking(ctx, x1 + w1 - edgeW1, y1, x1 + w1, y1, x2 + w2, y2, x2 + w2 - edgeW2, y2, seg.color.edge, canExtendSolidUp);
+    ctx.fillStyle = seg.color.edge;
+    ctx.beginPath();
+    traceRoadMarking(ctx, x1 - w1, y1, x1 - w1 + edgeW1, y1, x2 - w2 + edgeW2, y2, x2 - w2, y2, canExtendSolidUp);
+    traceRoadMarking(ctx, x1 + w1 - edgeW1, y1, x1 + w1, y1, x2 + w2, y2, x2 + w2 - edgeW2, y2, canExtendSolidUp);
+    ctx.fill();
   }
 
   const canExtendLaneUp = canExtendSolidUp && Boolean(nextSeg && nextSeg.color.lane);
+  const laneMinW = isLowTier ? 22 : 14;
 
   if (state.gameMode === 'oncoming') {
-    const divW1 = w1 * 0.017;
-    const divW2 = w2 * 0.017;
-    const divGap1 = w1 * 0.032;
-    const divGap2 = w2 * 0.032;
-    renderRoadMarking(ctx, x1 - divGap1 - divW1, y1, x1 - divGap1 + divW1, y1, x2 - divGap2 + divW2, y2, x2 - divGap2 - divW2, y2, '#ffbe0b', canExtendSolidUp);
-    renderRoadMarking(ctx, x1 + divGap1 - divW1, y1, x1 + divGap1 + divW1, y1, x2 + divGap2 + divW2, y2, x2 + divGap2 - divW2, y2, '#ffbe0b', canExtendSolidUp);
+    if (w1 >= (isLowTier ? 10 : 4)) {
+      const divW1 = w1 * 0.017;
+      const divW2 = w2 * 0.017;
+      const divGap1 = w1 * 0.032;
+      const divGap2 = w2 * 0.032;
+      ctx.fillStyle = '#ffbe0b';
+      ctx.beginPath();
+      traceRoadMarking(ctx, x1 - divGap1 - divW1, y1, x1 - divGap1 + divW1, y1, x2 - divGap2 + divW2, y2, x2 - divGap2 - divW2, y2, canExtendSolidUp);
+      traceRoadMarking(ctx, x1 + divGap1 - divW1, y1, x1 + divGap1 + divW1, y1, x2 + divGap2 + divW2, y2, x2 + divGap2 - divW2, y2, canExtendSolidUp);
+      ctx.fill();
+    }
 
-    if (seg.color.lane && w1 >= 14) {
+    if (seg.color.lane && w1 >= laneMinW) {
       const lw1 = w1 * 0.018;
       const lw2 = w2 * 0.018;
+      ctx.fillStyle = seg.color.lane;
+      ctx.beginPath();
       for (let i = 0; i < LANES_ONCOMING.length; i++) {
         const laneNorm = LANES_ONCOMING[i];
         const lx1 = x1 + w1 * laneNorm;
         const lx2 = x2 + w2 * laneNorm;
-        renderRoadMarking(ctx, lx1 - lw1, y1, lx1 + lw1, y1, lx2 + lw2, y2, lx2 - lw2, y2, seg.color.lane, canExtendLaneUp);
+        traceRoadMarking(ctx, lx1 - lw1, y1, lx1 + lw1, y1, lx2 + lw2, y2, lx2 - lw2, y2, canExtendLaneUp);
       }
+      ctx.fill();
     }
-  } else if (seg.color.lane && w1 >= 14) {
+  } else if (seg.color.lane && w1 >= laneMinW) {
     const lw1 = w1 * 0.020;
     const lw2 = w2 * 0.020;
-    const lanesNorm = state.gameMode === 'circuit' ? LANES_CIRCUIT : LANES_ONEWAY;
+    const lanesNorm = isCircuit ? LANES_CIRCUIT : LANES_ONEWAY;
+    ctx.fillStyle = seg.color.lane;
+    ctx.beginPath();
     for (let i = 0; i < lanesNorm.length; i++) {
       const laneNorm = lanesNorm[i];
       const lx1 = x1 + w1 * laneNorm;
       const lx2 = x2 + w2 * laneNorm;
-      renderRoadMarking(ctx, lx1 - lw1, y1, lx1 + lw1, y1, lx2 + lw2, y2, lx2 - lw2, y2, seg.color.lane, canExtendLaneUp);
+      traceRoadMarking(ctx, lx1 - lw1, y1, lx1 + lw1, y1, lx2 + lw2, y2, lx2 - lw2, y2, canExtendLaneUp);
     }
+    ctx.fill();
   }
 
-  // Линия старта/финиша с дистанционным упрощением шахматной сетки вдали
+  // Линия старта/финиша: вся шахматная сетка (24 клетки) рисуется ровно за 2 пакетных draw call
   if (seg.isStartFinish) {
     if (w1 >= 48) {
       const cols = 12;
       const midY = (y1 + y2) * 0.5;
       const midX = (x1 + x2) * 0.5;
       const midW = (w1 + w2) * 0.5;
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
       for (let c = 0; c < cols; c++) {
         const f1 = -1 + (2 * c) / cols;
         const f2 = -1 + (2 * (c + 1)) / cols;
-        const isWhite = c % 2 === 0;
-        renderPolygon(ctx, x1 + w1 * f1, y1, x1 + w1 * f2, y1, midX + midW * f2, midY, midX + midW * f1, midY, isWhite ? '#ffffff' : '#090314');
-        renderPolygon(ctx, midX + midW * f1, midY, midX + midW * f2, midY, x2 + w2 * f2, y2, x2 + w2 * f1, y2, isWhite ? '#090314' : '#ffffff');
+        if (c % 2 === 0) {
+          tracePolygon(ctx, x1 + w1 * f1, y1, x1 + w1 * f2, y1, midX + midW * f2, midY, midX + midW * f1, midY);
+        } else {
+          tracePolygon(ctx, midX + midW * f1, midY, midX + midW * f2, midY, x2 + w2 * f2, y2, x2 + w2 * f1, y2);
+        }
       }
+      ctx.fill();
+
+      ctx.fillStyle = '#090314';
+      ctx.beginPath();
+      for (let c = 0; c < cols; c++) {
+        const f1 = -1 + (2 * c) / cols;
+        const f2 = -1 + (2 * (c + 1)) / cols;
+        if (c % 2 === 1) {
+          tracePolygon(ctx, x1 + w1 * f1, y1, x1 + w1 * f2, y1, midX + midW * f2, midY, midX + midW * f1, midY);
+        } else {
+          tracePolygon(ctx, midX + midW * f1, midY, midX + midW * f2, midY, x2 + w2 * f2, y2, x2 + w2 * f1, y2);
+        }
+      }
+      ctx.fill();
     } else {
       const cols = 6;
-      for (let c = 0; c < cols; c++) {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      for (let c = 0; c < cols; c += 2) {
         const f1 = -1 + (2 * c) / cols;
         const f2 = -1 + (2 * (c + 1)) / cols;
-        renderPolygon(ctx, x1 + w1 * f1, y1, x1 + w1 * f2, y1, x2 + w2 * f2, y2, x2 + w2 * f1, y2, c % 2 === 0 ? '#ffffff' : '#090314');
+        tracePolygon(ctx, x1 + w1 * f1, y1, x1 + w1 * f2, y1, x2 + w2 * f2, y2, x2 + w2 * f1, y2);
       }
+      ctx.fill();
+
+      ctx.fillStyle = '#090314';
+      ctx.beginPath();
+      for (let c = 1; c < cols; c += 2) {
+        const f1 = -1 + (2 * c) / cols;
+        const f2 = -1 + (2 * (c + 1)) / cols;
+        tracePolygon(ctx, x1 + w1 * f1, y1, x1 + w1 * f2, y1, x2 + w2 * f2, y2, x2 + w2 * f1, y2);
+      }
+      ctx.fill();
     }
   }
 
@@ -592,8 +739,9 @@ export function renderSegment(ctx, seg, distIndex = 0, fogAlpha = 0) {
     }
   }
 
-  // Следы шин рисуются на дистанциях, где их ширина превышает ~0.5 px (fillQuad без двойного нахлёста альфы)
-  if (distIndex < 120 && w1 >= 22 && seg.skidMarks && seg.skidMarks.length > 0) {
+  // Следы шин: обе колеи каждой записи рисуются за один пакетный draw call
+  const skidMinW = isLowTier ? 34 : 22;
+  if (distIndex < detailMaxDist && w1 >= skidMinW && seg.skidMarks && seg.skidMarks.length > 0) {
     for (let i = 0; i < seg.skidMarks.length; i++) {
       const sm = seg.skidMarks[i];
       const sx1 = MathUtil.lerp(x1, x2, sm.t1);
@@ -607,23 +755,21 @@ export function renderSegment(ctx, seg, distIndex = 0, fogAlpha = 0) {
       const hw1 = sw1 * WHEEL_SKID_HALF_W;
       const hw2 = sw2 * WHEEL_SKID_HALF_W;
       const alphaIdx = MathUtil.clamp(Math.round(sm.alpha * 100), 0, 100);
-      const trackColor = sm.color || SKID_COLOR_CACHE[alphaIdx];
+      ctx.fillStyle = sm.color || SKID_COLOR_CACHE[alphaIdx];
+      ctx.beginPath();
 
       for (let w = 0; w < 2; w++) {
         const wheelSide = WHEEL_SIDES[w];
         const cx1 = sx1 + sw1 * (sm.x1 + wheelSide);
         const cx2 = sx2 + sw2 * (sm.x2 + wheelSide);
-        fillQuad(ctx, cx1 - hw1, sy1, cx1 + hw1, sy1, cx2 + hw2, sy2, cx2 - hw2, sy2, trackColor);
+        traceQuad(ctx, cx1 - hw1, sy1, cx1 + hw1, sy1, cx2 + hw2, sy2, cx2 - hw2, sy2);
       }
+      ctx.fill();
     }
   }
 
-  // Атмосферная дымка горизонта: накладывается точными полигонами по геометрии суши и берегового откоса,
-  // полностью исключая появление тёмных прямоугольных ступенек над открытым океаном слева.
-  const farBoost = distIndex > 205
-    ? Math.pow(MathUtil.clamp((distIndex - 205) / (DRAW_DISTANCE - 205), 0, 1), 1.6) * 0.78
-    : 0;
-  const effectiveFog = Math.min(0.86, Math.max(fogAlpha, farBoost));
+  // Атмосферная дымка горизонта: динамически привязана к activeDrawDist, на шоссе оба полигона рисуются за 1 draw call
+  const effectiveFog = computeEffectiveFog(distIndex, fogAlpha, activeDrawDist);
   if (effectiveFog > 0.01) {
     const fogColor = FOG_COLOR_CACHE[MathUtil.clamp(Math.round(effectiveFog * 100), 1, 100)];
     if (isCircuit) {
@@ -633,59 +779,66 @@ export function renderSegment(ctx, seg, distIndex = 0, fogAlpha = 0) {
       }
     } else if (coastBounds) {
       const rightEdge = LOGICAL_WIDTH + 48;
-      // 1. Точный полигон дымки по наклонному береговому откосу (от линии прибоя до бровки пляжа)
-      fillQuad(
+      ctx.fillStyle = fogColor;
+      ctx.beginPath();
+      traceQuad(
         ctx,
         coastBounds.shoreX1, coastBounds.seaY1,
         coastBounds.wetX1, y1,
         coastBounds.wetX2, y2,
-        coastBounds.shoreX2, coastBounds.seaY2,
-        fogColor
+        coastBounds.shoreX2, coastBounds.seaY2
       );
-      // 2. Точный полигон дымки по пляжу, дороге и правой суше (от бровки пляжа до правого края экрана)
       if (sliceH > 0.05 && Math.min(coastBounds.wetX1, coastBounds.wetX2) < rightEdge) {
-        fillQuad(
+        traceQuad(
           ctx,
           coastBounds.wetX1, y1,
           rightEdge, y1,
           rightEdge, y2,
-          coastBounds.wetX2, y2,
-          fogColor
+          coastBounds.wetX2, y2
         );
       }
+      ctx.fill();
     }
   }
 }
 
 /**
  * Пакетная перспективная неоновая сетка на обочине (OutRun / Tron Grid).
- * В городском кольцевом режиме рисует симметричную тротуарную сетку по обе стороны проспекта.
+ * Использует предрасчитанные цвета без аллокаций строк и отключается на профиле Low.
  */
 export function renderNeonGroundGrid(ctx, baseSegment) {
+  const profile = getActiveRenderProfile();
+  if (!profile.enableNeonGrid) return;
+
   const segments = state.segments;
   const totalSegs = segments.length;
   if (!totalSegs || !baseSegment) return;
 
   const isCircuit = state.gameMode === 'circuit';
   const quality = state.fxQualityScale || 1.0;
+  const activeDrawDist = profile.drawDistance || DRAW_DISTANCE;
   const maxSegs = Math.min(
-    DRAW_DISTANCE,
-    Math.max(24, Math.round(SYNTHWAVE_CONFIG.neonGridSegments * quality))
+    activeDrawDist,
+    Math.max(20, Math.round(SYNTHWAVE_CONFIG.neonGridSegments * quality * (profile.tier === 'medium' ? 0.78 : 1.0)))
   );
-  const rowStep = quality < 0.7
+  const rowStep = (quality < 0.75 || profile.tier === 'medium')
     ? SYNTHWAVE_CONFIG.neonGridRowStep + 2
     : SYNTHWAVE_CONFIG.neonGridRowStep;
 
   const LOGICAL_WIDTH = state.logicalWidth;
   const frameId = state.frameCounter;
   const activeDepth = state.activeCameraDepth;
-  const alphaBoost = isWetRoadActive() ? 1.0 : 0.78;
+  const isWet = isWetRoadActive();
+  const bandColors = isCircuit
+    ? (isWet ? GRID_CIRCUIT_WET_COLORS : GRID_CIRCUIT_DRY_COLORS)
+    : (isWet ? GRID_HIGHWAY_WET_COLORS : GRID_HIGHWAY_DRY_COLORS);
   const longOffsets = isCircuit ? GRID_CITY_OFFSETS : GRID_LONG_OFFSETS;
 
   const band1End = Math.floor(maxSegs * 0.36);
   const band2End = Math.floor(maxSegs * 0.70);
 
-  ctx.save();
+  const prevLineWidth = ctx.lineWidth;
+  const prevStrokeStyle = ctx.strokeStyle;
   ctx.lineWidth = 1.1;
 
   for (let band = 0; band < 3; band++) {
@@ -693,10 +846,7 @@ export function renderNeonGroundGrid(ctx, baseSegment) {
     const endN = band === 0 ? band1End : (band === 1 ? band2End : maxSegs);
     if (startN >= endN) continue;
 
-    const bandAlpha = (band === 0 ? 0.21 : (band === 1 ? 0.13 : 0.06)) * alphaBoost;
-    ctx.strokeStyle = isCircuit
-      ? `rgba(0, 240, 255, ${(bandAlpha * 0.78).toFixed(3)})`
-      : `rgba(255, 42, 133, ${bandAlpha.toFixed(3)})`;
+    ctx.strokeStyle = bandColors[band];
     ctx.beginPath();
 
     for (let n = startN; n < endN; n++) {
@@ -777,7 +927,8 @@ export function renderNeonGroundGrid(ctx, baseSegment) {
     ctx.stroke();
   }
 
-  ctx.restore();
+  ctx.lineWidth = prevLineWidth;
+  ctx.strokeStyle = prevStrokeStyle;
 }
 
 /**
@@ -827,16 +978,23 @@ export function renderWetRoadReflections(ctx, baseSegment) {
   const trackLength = state.trackLength;
   if (!totalSegs || trackLength <= 0) return;
 
+  const profile = getActiveRenderProfile();
+  const isLowTier = profile.tier === 'low';
+  const activeDrawDist = profile.drawDistance || DRAW_DISTANCE;
   const quality = state.fxQualityScale || 1.0;
+  const tierDistMult = isLowTier ? 0.65 : (profile.tier === 'medium' ? 0.85 : 1.0);
   const maxSegs = Math.min(
-    DRAW_DISTANCE,
-    Math.max(24, Math.round(DRAW_DISTANCE * SYNTHWAVE_CONFIG.wetStreakMaxDistRatio * quality))
+    activeDrawDist,
+    Math.max(18, Math.round(activeDrawDist * SYNTHWAVE_CONFIG.wetStreakMaxDistRatio * quality * tierDistMult))
   );
   const frameId = state.frameCounter;
   const isCircuit = state.gameMode === 'circuit';
   // Позиция шлейфа фонаря выровнена под реальный вылет плафона
   const lampEdgeOffset = isCircuit ? 1.11 : 1.06;
-  const minCarW = SYNTHWAVE_CONFIG.wetStreakMinCarWidthPx || 14;
+  const minCarW = isLowTier
+    ? Math.max(24, SYNTHWAVE_CONFIG.wetStreakMinCarWidthPx || 14)
+    : (SYNTHWAVE_CONFIG.wetStreakMinCarWidthPx || 14);
+  const minLampRoadW = isLowTier ? 20 : 12;
 
   for (let n = 0; n < maxSegs; n++) {
     const seg = segments[(baseSegment.index + n) % totalSegs];
@@ -854,8 +1012,8 @@ export function renderWetRoadReflections(ctx, baseSegment) {
       const sy = seg.p1.screen.y;
       const distFade = MathUtil.clamp(1 - n / maxSegs, 0, 1);
 
-      if (seg.lightSource === 1 && w1 >= 12) {
-        const wFade = MathUtil.clamp((w1 - 12) / 24, 0, 1);
+      if (seg.lightSource === 1 && w1 >= minLampRoadW) {
+        const wFade = MathUtil.clamp((w1 - minLampRoadW) / 24, 0, 1);
         const streakW = Math.max(3.5, w1 * 0.17);
         const streakH = Math.max(12, w1 * 0.64);
         const alpha = 0.34 * distFade * wFade;
@@ -874,11 +1032,13 @@ export function renderWetRoadReflections(ctx, baseSegment) {
 
         queueWetStreak(streakType, sx - w1 * 0.72, sy, streakW, streakH, alpha, clipY);
         queueWetStreak(streakType, sx + w1 * 0.72, sy, streakW, streakH, alpha, clipY);
-        queueWetStreak(streakType, sx, sy, streakW * 1.4, streakH * 0.85, alpha * 0.52, clipY);
+        if (!isLowTier) {
+          queueWetStreak(streakType, sx, sy, streakW * 1.4, streakH * 0.85, alpha * 0.52, clipY);
+        }
       }
     }
 
-    // 2. Отражения оптики трафика и соперников на мокром асфальте по точной координате car.z (без рывков по сегментам)
+    // 2. Отражения оптики трафика и соперников на мокром асфальте по точной координате car.z
     if (seg.cars.length > 0 && seg.p1.camera.z > MIN_CAR_CAM_Z * 0.6) {
       const distFade = MathUtil.clamp(1 - n / maxSegs, 0, 1);
       if (distFade > 0.04) {
@@ -934,7 +1094,7 @@ export function renderWetRoadReflections(ctx, baseSegment) {
           }
 
           // Янтарные отражения поворотников при перестроении и аварийной сигнализации у повреждённых машин трафика
-          if (!car.isRival) {
+          if (!car.isRival && !isLowTier) {
             const hazardOn = car.damagedByPlayer && (Math.floor(state.animClockMs / 260) % 2 === 0);
             const signalOn = !car.damagedByPlayer && car.turnSignal !== 0 && (Math.floor((car.signalElapsed || 0) / 0.18) % 2 === 0);
             if (hazardOn || signalOn) {
@@ -1022,7 +1182,8 @@ function getSharedHeadlightGradient(ctx, nearY, farY) {
 }
 
 /**
- * Отрисовка световых конусов фар автомобиля игрока на дорожном полотне (без ежекадровых замыканий и градиентов)
+ * Отрисовка световых конусов фар автомобиля игрока на дорожном полотне
+ * с адаптивным числом шагов и слоёв под текущий профиль производительности.
  */
 export function renderRoadHeadlights(ctx) {
   const LOGICAL_WIDTH = state.logicalWidth;
@@ -1036,6 +1197,10 @@ export function renderRoadHeadlights(ctx) {
   const leftFlicker = !leftBroken && hasDamageSystem && (state.frontDamage >= 2 || state.leftDamage >= 2 || state.visualDamage >= 4) && (flickerPhase % 4 === 0);
   const rightFlicker = !rightBroken && hasDamageSystem && (state.frontDamage >= 1 || state.rightDamage >= 2) && (flickerPhase % 5 === 2);
   if ((leftBroken || leftFlicker) && (rightBroken || rightFlicker)) return;
+
+  const profile = getActiveRenderProfile();
+  const isLowTier = profile.tier === 'low';
+  const beamSteps = isLowTier ? 8 : (profile.tier === 'medium' ? 14 : HEADLIGHT_STEPS);
 
   const halfLen = PLAYER_LEN_Z * 0.5;
   const frontBumperCamZ = PLAYER_Z + PLAYER_CENTER_OFFSET_Z + halfLen;
@@ -1062,8 +1227,8 @@ export function renderRoadHeadlights(ctx) {
   let sliceCount = 0;
   let minYSoFar = Infinity;
 
-  for (let i = 0; i <= HEADLIGHT_STEPS; i++) {
-    const dZ = (i / HEADLIGHT_STEPS) * HEADLIGHT_BEAM_DIST_Z;
+  for (let i = 0; i <= beamSteps; i++) {
+    const dZ = (i / beamSteps) * HEADLIGHT_BEAM_DIST_Z;
     const camZ = frontBumperCamZ + dZ;
     const s = i === 0 ? frontSample : sampleRoadAtZ(state.position + camZ, _hlStepSample);
     if (!s || s.scale <= 0) break;
@@ -1088,17 +1253,23 @@ export function renderRoadHeadlights(ctx) {
   const beamGrad = getSharedHeadlightGradient(ctx, nearY, farY);
   const wetBoost = isWetRoadActive() ? 1.15 : 1.0;
 
-  ctx.save();
-  ctx.globalCompositeOperation = 'screen';
+  // На профиле Low избегаем режима наложения 'screen' для крупных конусов фар ради экономии fill-rate
+  const prevComp = ctx.globalCompositeOperation;
+  const useScreenComp = !isLowTier;
+  if (useScreenComp && prevComp !== 'screen') {
+    ctx.globalCompositeOperation = 'screen';
+  }
+
+  const softLayers = profile.enableSoftShadows ? SOFT_HEADLIGHT_LAYERS_HIGH : SOFT_HEADLIGHT_LAYERS_FAST;
 
   for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
     const sideSign = sideIdx === 0 ? -1 : 1;
     if (sideSign < 0 && (leftBroken || leftFlicker)) continue;
     if (sideSign > 0 && (rightBroken || rightFlicker)) continue;
 
-    if (isSoftLight) {
-      for (let l = 0; l < SOFT_HEADLIGHT_LAYERS.length; l++) {
-        const layer = SOFT_HEADLIGHT_LAYERS[l];
+    if (isSoftLight && !isLowTier) {
+      for (let l = 0; l < softLayers.length; l++) {
+        const layer = softLayers[l];
         drawHeadlightBeamPoly(
           ctx,
           beamGrad,
@@ -1140,5 +1311,7 @@ export function renderRoadHeadlights(ctx) {
     }
   }
 
-  ctx.restore();
+  if (useScreenComp && prevComp !== 'screen') {
+    ctx.globalCompositeOperation = prevComp;
+  }
 }

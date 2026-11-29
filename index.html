@@ -83,7 +83,7 @@
           tabindex="-1"
         >
           <svg class="ui-icon" aria-hidden="true"><use href="#ico-home"></use></svg>
-          <span class="btn-label" data-i18n="mobileMenuBtn">МЕНЮ</span>
+          <span class="btn-label" data-i18n="mobileMenuBtn">MENU</span>
         </button>
         <button
           id="mobile-pause-btn"
@@ -93,7 +93,7 @@
         >
           <svg class="ui-icon icon-pause" aria-hidden="true"><use href="#ico-pause"></use></svg>
           <svg class="ui-icon icon-play" aria-hidden="true"><use href="#ico-play"></use></svg>
-          <span class="btn-label" data-i18n="mobilePauseBtn">ПАУЗА</span>
+          <span class="btn-label" data-i18n="mobilePauseBtn">PAUSE</span>
         </button>
       </div>
       <button
@@ -101,12 +101,12 @@
         class="top-bar-btn mute-btn"
         type="button"
         tabindex="-1"
-        aria-label="Включить или выключить звук"
+        aria-label="Toggle sound on or off"
         data-i18n-aria="muteAria"
       >
         <svg class="ui-icon icon-vol-on" aria-hidden="true"><use href="#ico-volume-on"></use></svg>
         <svg class="ui-icon icon-vol-off" aria-hidden="true"><use href="#ico-volume-off"></use></svg>
-        <span class="btn-label">ЗВУК: ВКЛ</span>
+        <span class="btn-label">SOUND: ON</span>
       </button>
     </div>
 
@@ -120,12 +120,12 @@
         class="mute-btn"
         type="button"
         tabindex="-1"
-        title="Включить/выключить звук (M)"
+        title="Toggle sound (M)"
         data-i18n-title="muteTitle"
       >
         <svg class="ui-icon icon-vol-on" aria-hidden="true"><use href="#ico-volume-on"></use></svg>
         <svg class="ui-icon icon-vol-off" aria-hidden="true"><use href="#ico-volume-off"></use></svg>
-        <span class="btn-label">ЗВУК: ВКЛ</span>
+        <span class="btn-label">SOUND: ON</span>
       </button>
 
       <!-- Стартовый экран -->
@@ -142,15 +142,15 @@
             <div class="setup-options" id="track-mode-group">
               <button type="button" class="mode-pill active" data-mode="oneway" aria-pressed="true">
                 <svg class="ui-icon" aria-hidden="true"><use href="#ico-oneway"></use></svg>
-                <span class="btn-label" data-i18n="modeOneway">ПОПУТНЫЙ</span>
+                <span class="btn-label" data-i18n="modeOneway">ONE-WAY</span>
               </button>
               <button type="button" class="mode-pill" data-mode="oncoming" aria-pressed="false">
                 <svg class="ui-icon" aria-hidden="true"><use href="#ico-oncoming"></use></svg>
-                <span class="btn-label" data-i18n="modeOncoming">ВСТРЕЧКА</span>
+                <span class="btn-label" data-i18n="modeOncoming">ONCOMING</span>
               </button>
               <button type="button" class="mode-pill circuit-pill" data-mode="circuit" aria-pressed="false">
                 <svg class="ui-icon" aria-hidden="true"><use href="#ico-flag"></use></svg>
-                <span class="btn-label" data-i18n="modeCircuit">КОЛЬЦЕВОЙ</span>
+                <span class="btn-label" data-i18n="modeCircuit">CIRCUIT</span>
               </button>
             </div>
           </div>
@@ -159,14 +159,14 @@
             <div class="setup-options" id="difficulty-group">
               <button type="button" class="mode-pill active" data-diff="arcade" aria-pressed="true">
                 <svg class="ui-icon" aria-hidden="true"><use href="#ico-star"></use></svg>
-                <span class="btn-label" data-i18n="diffArcade">ЛЕГКО</span>
+                <span class="btn-label" data-i18n="diffArcade">EASY</span>
               </button>
               <button type="button" class="mode-pill hardcore-pill" data-diff="hardcore" aria-pressed="false">
                 <span class="icon-pair" aria-hidden="true">
                   <svg class="ui-icon"><use href="#ico-star"></use></svg>
                   <svg class="ui-icon"><use href="#ico-star"></use></svg>
                 </span>
-                <span class="btn-label" data-i18n="diffHardcore">НОРМАЛЬНО</span>
+                <span class="btn-label" data-i18n="diffHardcore">NORMAL</span>
               </button>
             </div>
           </div>
@@ -175,11 +175,11 @@
         <div class="overlay-actions start-actions">
           <button id="start-btn" class="arcade-btn" type="button">
             <svg class="ui-icon" aria-hidden="true"><use href="#ico-play"></use></svg>
-            <span class="btn-label" data-i18n="btnStart">СТАРТ</span>
+            <span class="btn-label" data-i18n="btnStart">START</span>
           </button>
           <button id="settings-btn" class="secondary-btn" type="button">
             <svg class="ui-icon" aria-hidden="true"><use href="#ico-gear"></use></svg>
-            <span class="btn-label" data-i18n="btnSettings">НАСТРОЙКИ</span>
+            <span class="btn-label" data-i18n="btnSettings">SETTINGS</span>
           </button>
         </div>
         <div class="blink-hint" data-i18n="hintStart">НАЖМИТЕ ENTER ИЛИ ПРОБЕЛ</div>
@@ -192,7 +192,7 @@
           <div><span class="key-cap">M</span> <span data-i18n="ctrlSound">Звук</span></div>
         </div>
 
-        <div id="game-version" class="game-version" aria-label="Версия игры" data-i18n-aria="versionAria">v1.3.3</div>
+        <div id="game-version" class="game-version" aria-label="Версия игры" data-i18n-aria="versionAria">v1.3.4</div>
       </div>
 
       <!-- Экран настроек -->
@@ -208,32 +208,42 @@
               <button type="button" class="mode-pill" data-lang="en" aria-pressed="false">EN</button>
             </div>
           </div>
+          <!-- Профиль графики: управляет масштабом буфера, дальностью прорисовки, LOD и частотой кэша HUD -->
+          <div class="setup-row">
+            <span class="setup-label" data-i18n="settingQuality">Качество графики</span>
+            <div class="setup-options quality-options" id="settings-quality-group">
+              <button type="button" class="mode-pill" data-quality="low" aria-pressed="false" data-i18n="optLow">LOW</button>
+              <button type="button" class="mode-pill" data-quality="medium" aria-pressed="false" data-i18n="optMed">MED</button>
+              <button type="button" class="mode-pill active" data-quality="high" aria-pressed="true" data-i18n="optHigh">HIGH</button>
+              <button type="button" class="mode-pill" data-quality="ultra" aria-pressed="false" data-i18n="optUltra">ULTRA</button>
+            </div>
+          </div>
           <div class="setup-row">
             <span class="setup-label" data-i18n="settingParticles">Дым и частицы</span>
             <div class="setup-options" id="settings-particles-group">
-              <button type="button" class="mode-pill" data-particles="off" aria-pressed="false" data-i18n="optOff">ВЫКЛ</button>
-              <button type="button" class="mode-pill active" data-particles="on" aria-pressed="true" data-i18n="optOn">ВКЛ</button>
+              <button type="button" class="mode-pill" data-particles="off" aria-pressed="false" data-i18n="optOff">OFF</button>
+              <button type="button" class="mode-pill active" data-particles="on" aria-pressed="true" data-i18n="optOn">ON</button>
             </div>
           </div>
           <div class="setup-row">
             <span class="setup-label" data-i18n="settingLight">Свет и тени</span>
             <div class="setup-options" id="settings-light-group">
-              <button type="button" class="mode-pill active" data-light="hard" aria-pressed="true" data-i18n="optHard">ЖЁСТКИЕ</button>
-              <button type="button" class="mode-pill" data-light="soft" aria-pressed="false" data-i18n="optSoft">МЯГКИЕ</button>
+              <button type="button" class="mode-pill active" data-light="hard" aria-pressed="true" data-i18n="optHard">HARD</button>
+              <button type="button" class="mode-pill" data-light="soft" aria-pressed="false" data-i18n="optSoft">SOFT</button>
             </div>
           </div>
           <div class="setup-row">
-            <span class="setup-label" data-i18n="settingSurface">Покрытие трассы</span>
+            <span class="setup-label" data-i18n="settingSurface">Отражения</span>
             <div class="setup-options" id="settings-surface-group">
-              <button type="button" class="mode-pill" data-surface="dry" aria-pressed="false" data-i18n="optDry">СУХОЕ</button>
-              <button type="button" class="mode-pill active" data-surface="wet" aria-pressed="true" data-i18n="optWet">МОКРЫЙ НЕОН</button>
+              <button type="button" class="mode-pill" data-surface="dry" aria-pressed="false" data-i18n="optDry">OFF</button>
+              <button type="button" class="mode-pill active" data-surface="wet" aria-pressed="true" data-i18n="optWet">ON</button>
             </div>
           </div>
           <div class="setup-row">
             <span class="setup-label" data-i18n="settingSound">Звук</span>
             <div class="setup-options" id="settings-sound-group">
-              <button type="button" class="mode-pill" data-sound="off" aria-pressed="false" data-i18n="optOff">ВЫКЛ</button>
-              <button type="button" class="mode-pill active" data-sound="on" aria-pressed="true" data-i18n="optOn">ВКЛ</button>
+              <button type="button" class="mode-pill" data-sound="off" aria-pressed="false" data-i18n="optOff">OFF</button>
+              <button type="button" class="mode-pill active" data-sound="on" aria-pressed="true" data-i18n="optOn">ON</button>
             </div>
           </div>
 
@@ -246,14 +256,14 @@
               aria-controls="dev-settings-content"
             >
               <svg class="ui-icon dev-settings-arrow" aria-hidden="true"><use href="#ico-chevron-right"></use></svg>
-              <span data-i18n="devSettingsToggle">Тестовые настройки</span>
+              <span data-i18n="devSettingsToggle">Developer Options</span>
             </button>
             <div id="dev-settings-content" class="dev-settings-content hidden">
               <div class="setup-row dev-setup-row">
                 <span class="setup-label" data-i18n="settingFps">Счётчик кадров</span>
                 <div class="setup-options" id="settings-fps-group">
-                  <button type="button" class="mode-pill active" data-fps="off" aria-pressed="true" data-i18n="optOff">ВЫКЛ</button>
-                  <button type="button" class="mode-pill" data-fps="on" aria-pressed="false" data-i18n="optOn">ВКЛ</button>
+                  <button type="button" class="mode-pill active" data-fps="off" aria-pressed="true" data-i18n="optOff">OFF</button>
+                  <button type="button" class="mode-pill" data-fps="on" aria-pressed="false" data-i18n="optOn">ON</button>
                 </div>
               </div>
             </div>
@@ -263,7 +273,7 @@
         <div class="overlay-actions settings-actions">
           <button id="settings-back-btn" class="arcade-btn" type="button">
             <svg class="ui-icon" aria-hidden="true"><use href="#ico-arrow-left"></use></svg>
-            <span class="btn-label" data-i18n="btnBack">НАЗАД</span>
+            <span class="btn-label" data-i18n="btnBack">BACK</span>
           </button>
         </div>
         <div class="blink-hint" data-i18n="hintSettings">ESC / ENTER — НАЗАД В МЕНЮ</div>
@@ -277,11 +287,11 @@
         <div class="overlay-actions gameover-actions">
           <button id="resume-btn" class="arcade-btn" type="button">
             <svg class="ui-icon" aria-hidden="true"><use href="#ico-play"></use></svg>
-            <span class="btn-label" data-i18n="btnResume">ПРОДОЛЖИТЬ</span>
+            <span class="btn-label" data-i18n="btnResume">RESUME</span>
           </button>
           <button id="pause-menu-btn" class="secondary-btn" type="button">
             <svg class="ui-icon" aria-hidden="true"><use href="#ico-home"></use></svg>
-            <span class="btn-label" data-i18n="btnMainMenu">В ГЛАВНОЕ МЕНЮ</span>
+            <span class="btn-label" data-i18n="btnMainMenu">MAIN MENU</span>
           </button>
         </div>
         <div class="blink-hint" data-i18n="hintPause">ESC / P / ENTER — ПРОДОЛЖИТЬ</div>
@@ -315,11 +325,11 @@
         <div class="overlay-actions gameover-actions">
           <button id="restart-btn" class="arcade-btn" type="button">
             <svg class="ui-icon" aria-hidden="true"><use href="#ico-restart"></use></svg>
-            <span class="btn-label" data-i18n="btnRestart">ИГРАТЬ СНОВА</span>
+            <span class="btn-label" data-i18n="btnRestart">PLAY AGAIN</span>
           </button>
           <button id="menu-btn" class="secondary-btn" type="button">
             <svg class="ui-icon" aria-hidden="true"><use href="#ico-home"></use></svg>
-            <span class="btn-label" data-i18n="btnMainMenu">В ГЛАВНОЕ МЕНЮ</span>
+            <span class="btn-label" data-i18n="btnMainMenu">MAIN MENU</span>
           </button>
         </div>
         <div class="blink-hint" data-i18n="hintGameover">ENTER / ПРОБЕЛ — РЕСТАРТ • ESC — МЕНЮ</div>
@@ -329,16 +339,16 @@
     <!-- Внешняя сенсорная панель управления под игровым экраном -->
     <div id="touch-controls">
       <div class="touch-group">
-        <button id="btn-left" class="touch-btn" type="button" tabindex="-1" aria-label="Влево" data-i18n-aria="touchLeft">
+        <button id="btn-left" class="touch-btn" type="button" tabindex="-1" aria-label="Steer left" data-i18n-aria="touchLeft">
           <svg class="ui-icon touch-arrow-icon" aria-hidden="true"><use href="#ico-steer-left"></use></svg>
         </button>
-        <button id="btn-right" class="touch-btn" type="button" tabindex="-1" aria-label="Вправо" data-i18n-aria="touchRight">
+        <button id="btn-right" class="touch-btn" type="button" tabindex="-1" aria-label="Steer right" data-i18n-aria="touchRight">
           <svg class="ui-icon touch-arrow-icon" aria-hidden="true"><use href="#ico-steer-right"></use></svg>
         </button>
       </div>
       <div class="touch-group">
-        <button id="btn-brake" class="touch-btn pedal-brake" type="button" tabindex="-1" data-i18n="touchBrake">СТОП / R</button>
-        <button id="btn-gas" class="touch-btn pedal-gas" type="button" tabindex="-1" data-i18n="touchGas">ГАЗ</button>
+        <button id="btn-brake" class="touch-btn pedal-brake" type="button" tabindex="-1" data-i18n="touchBrake">STOP / R</button>
+        <button id="btn-gas" class="touch-btn pedal-gas" type="button" tabindex="-1" data-i18n="touchGas">GAS</button>
       </div>
     </div>
   </div>

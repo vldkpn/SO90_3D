@@ -9,6 +9,7 @@ import {
   PLAYER_LEN_Z,
   PLAYER_WIDTH_NORM,
   BASE_MAX_KMH,
+  MIN_ALLOWED_MAX_KMH,
   WORLD_UNITS_PER_METER,
   MAX_SPEED,
   MAX_REVERSE_SPEED,
@@ -276,47 +277,23 @@ function shiftPlayerZ(delta, trackLength) {
   }
 }
 
+/**
+ * Регистрация столкновения и расчёт штрафов скорости, прочности и внешних повреждений кузова.
+ * В режиме «Легко» все степени внешнего износа и разрушения спойлера равномерно распределены
+ * по всему диапазону штрафа максимальной скорости (320 → 120 км/ч), а финальная стадия
+ * достигается строго при максимальном ограничении скорости (120 км/ч).
+ */
 function registerCollision(damagePoints = 1, fatalReason = null, hitContext = _hitContext) {
   if (state.gameMode === 'circuit') {
     return false;
   }
 
   const resolvedFatal = fatalReason || t('goCarWrecked');
+  const isHardcore = state.difficulty === 'hardcore';
   // В режиме «Легко» ограничиваем штраф за один удар, отвязывая его от смертельного урона хардкора
   const rawDmg = Math.max(1, damagePoints);
-  const dmg = state.difficulty === 'hardcore' ? rawDmg : Math.min(2, rawDmg);
+  const dmg = isHardcore ? rawDmg : Math.min(2, rawDmg);
   const penaltySec = Math.round(COLLISION_TIME_PENALTY);
-
-  const side = hitContext.side || 'center';
-  const zone = hitContext.zone || 'front';
-  const sideDelta = Math.max(1, Math.min(2, dmg));
-
-  if (side === 'left') {
-    state.leftDamage = Math.min(3, state.leftDamage + sideDelta);
-  } else if (side === 'right') {
-    state.rightDamage = Math.min(3, state.rightDamage + sideDelta);
-  } else {
-    if (state.leftDamage <= state.rightDamage) {
-      state.leftDamage = Math.min(3, state.leftDamage + 1);
-    } else {
-      state.rightDamage = Math.min(3, state.rightDamage + 1);
-    }
-    if (dmg >= 2) {
-      state.leftDamage = Math.min(3, state.leftDamage + 1);
-      state.rightDamage = Math.min(3, state.rightDamage + 1);
-    }
-  }
-
-  if (zone === 'rear') {
-    state.rearDamage = Math.min(3, state.rearDamage + sideDelta);
-  } else if (zone === 'front') {
-    state.frontDamage = Math.min(3, state.frontDamage + sideDelta);
-    if (dmg >= 2) {
-      state.rearDamage = Math.min(3, state.rearDamage + 1);
-    }
-  } else {
-    state.rearDamage = Math.min(3, state.rearDamage + 1);
-  }
 
   state.collisionCount += dmg;
   const cappedKmh = getCurrentMaxAllowedKmh();
@@ -325,12 +302,74 @@ function registerCollision(damagePoints = 1, fatalReason = null, hitContext = _h
     state.speed = cappedSpeed;
   }
 
+  // Прогресс штрафа скорости [0..1] на всём диапазоне 320 -> 120 км/ч для режима «Легко»
+  const speedPenaltySpan = Math.max(1, BASE_MAX_KMH - MIN_ALLOWED_MAX_KMH);
+  const arcadeProgress = isHardcore
+    ? 1
+    : MathUtil.clamp((BASE_MAX_KMH - cappedKmh) / speedPenaltySpan, 0, 1);
+  const isArcadeMaxPenalty = !isHardcore && cappedKmh <= MIN_ALLOWED_MAX_KMH;
+
+  // Верхний предел зональных повреждений (царапины/мерцание/выбитые фары) синхронизирован с прогрессом штрафа:
+  // 1 (300–260 км/ч) -> 2 (240–140 км/ч) -> 3 (только при максимальном штрафе 120 км/ч)
+  const zoneCap = isHardcore
+    ? 3
+    : (isArcadeMaxPenalty ? 3 : (arcadeProgress >= 0.40 ? 2 : 1));
+  const side = hitContext.side || 'center';
+  const zone = hitContext.zone || 'front';
+  const sideDelta = isHardcore ? Math.max(1, Math.min(2, dmg)) : 1;
+
+  if (side === 'left') {
+    state.leftDamage = Math.min(zoneCap, state.leftDamage + sideDelta);
+  } else if (side === 'right') {
+    state.rightDamage = Math.min(zoneCap, state.rightDamage + sideDelta);
+  } else {
+    if (state.leftDamage <= state.rightDamage) {
+      state.leftDamage = Math.min(zoneCap, state.leftDamage + 1);
+    } else {
+      state.rightDamage = Math.min(zoneCap, state.rightDamage + 1);
+    }
+    if (dmg >= 2) {
+      state.leftDamage = Math.min(zoneCap, state.leftDamage + 1);
+      state.rightDamage = Math.min(zoneCap, state.rightDamage + 1);
+    }
+  }
+
+  if (zone === 'rear') {
+    state.rearDamage = Math.min(zoneCap, state.rearDamage + sideDelta);
+  } else if (zone === 'front') {
+    state.frontDamage = Math.min(zoneCap, state.frontDamage + sideDelta);
+    if (dmg >= 2 && (isHardcore || arcadeProgress >= 0.30)) {
+      state.rearDamage = Math.min(zoneCap, state.rearDamage + 1);
+    }
+  } else if (isHardcore || arcadeProgress >= 0.30) {
+    state.rearDamage = Math.min(zoneCap, state.rearDamage + 1);
+  }
+
   // На первом ударе заезда visualDamage ещё равен 0, что гарантирует чистый сброс стадии спойлера после рестарта
   const prevSpoilerStage = state.visualDamage === 0 ? 0 : (state.spoilerStage || 0);
-  const nextVisDmg = state.difficulty !== 'hardcore'
-    ? Math.min(4, Math.max(state.visualDamage, Math.ceil(state.collisionCount * 0.85)))
-    : MAX_HARDCORE_COLLISIONS - Math.max(0, state.collisionsLeft - dmg);
-  const isFatalHardcore = state.difficulty === 'hardcore' && (state.collisionsLeft - dmg) <= 0;
+  let nextVisDmg;
+  if (isHardcore) {
+    nextVisDmg = MAX_HARDCORE_COLLISIONS - Math.max(0, state.collisionsLeft - dmg);
+  } else if (isArcadeMaxPenalty) {
+    // 120 км/ч (100% штрафа): финальная стадия внешних повреждений
+    nextVisDmg = 4;
+  } else if (arcadeProgress >= 0.60) {
+    // 200–140 км/ч (60–90% штрафа): дым из-под капота, копоть, троение, Check Engine
+    nextVisDmg = 3;
+  } else if (arcadeProgress >= 0.30) {
+    // 260–220 км/ч (30–50% штрафа): вмятины, провисание бампера, перекос номера, погнутый спойлер
+    nextVisDmg = 2;
+  } else if (arcadeProgress > 0) {
+    // 300–280 км/ч (10–20% штрафа): лёгкие царапины и первые трещины заднего стекла
+    nextVisDmg = 1;
+  } else {
+    nextVisDmg = 0;
+  }
+  if (!isHardcore) {
+    nextVisDmg = Math.max(state.visualDamage, nextVisDmg);
+  }
+
+  const isFatalHardcore = isHardcore && (state.collisionsLeft - dmg) <= 0;
 
   // Однократная фиксация стороны первичного повреждения спойлера
   if (state.spoilerDamageSide === 0 && nextVisDmg >= 2) {
@@ -345,14 +384,23 @@ function registerCollision(damagePoints = 1, fatalReason = null, hitContext = _h
     }
   }
 
-  // Поэтапное разрушение антикрыла: 0 (целый) -> 1 (погнут) -> 2 (отлетела одна половина) -> 3 (на следующем ударе отлетает вторая)
+  // Поэтапное разрушение антикрыла:
+  // 0 (целый) -> 1 (погнут с 260 км/ч) -> 2 (отлетела одна половина с 160 км/ч) -> 3 (оторван полностью при 120 км/ч)
   let nextSpoilerStage = prevSpoilerStage;
-  if (isFatalHardcore || prevSpoilerStage >= 2) {
+  if (isHardcore) {
+    if (isFatalHardcore || prevSpoilerStage >= 2) {
+      nextSpoilerStage = 3;
+    } else if (nextVisDmg >= 4) {
+      nextSpoilerStage = 2;
+    } else if (nextVisDmg >= 2) {
+      nextSpoilerStage = 1;
+    }
+  } else if (isArcadeMaxPenalty) {
     nextSpoilerStage = 3;
-  } else if (nextVisDmg >= 4) {
-    nextSpoilerStage = 2;
-  } else if (nextVisDmg >= 2) {
-    nextSpoilerStage = 1;
+  } else if (arcadeProgress >= 0.75) {
+    nextSpoilerStage = Math.max(prevSpoilerStage, 2);
+  } else if (arcadeProgress >= 0.30) {
+    nextSpoilerStage = Math.max(prevSpoilerStage, 1);
   }
   state.spoilerStage = nextSpoilerStage;
 
@@ -367,7 +415,7 @@ function registerCollision(damagePoints = 1, fatalReason = null, hitContext = _h
     spawnParticles(debrisX, debrisY, 3, '#1c1630', 155, 115, RANGE_SPOILER_DEBRIS_SIZE, RANGE_SPOILER_DEBRIS_LIFE);
   }
 
-  if (state.difficulty !== 'hardcore') {
+  if (!isHardcore) {
     state.visualDamage = nextVisDmg;
     if (applyCollisionTimePenalty(COLLISION_TIME_PENALTY)) return true;
     const engineWarn = state.visualDamage >= 3 ? t('bannerEngineDamagedSuffix') : '';

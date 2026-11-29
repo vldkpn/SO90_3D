@@ -5,7 +5,7 @@ import {
   SEGMENT_LENGTH
 } from './config.js';
 import { MathUtil } from './utils.js';
-import { state, getSunX } from './state.js';
+import { state, getSunX, getActiveRenderProfile } from './state.js';
 import {
   MIN_BUILDING_CAM_Z,
   HALO_STOPS,
@@ -40,7 +40,7 @@ const CITY_BUILDING_SPECS = Object.freeze([
   Object.freeze({ wMult: 1.18, hMult: 1.88, rows: 5, body: '#110829', side: '#080318', accent: '#00f0ff', winA: '#ffbe0b', winB: '#ff5ca8', spire: 0.16 })
 ]);
 
-// Предрасчитанная тригонометрия кроны пальм (убирает ~1400 вызовов sin/cos за кадр)
+// Предрасчитанная тригонометрия кроны пальм (используется 1 раз при запекании спрайтов в offscreen-кэш)
 const PALM_BASE_ANGLES = [-2.6, -1.9, -1.2, -0.5, 0.2, 0.7];
 const PALM_FRONDS = Object.freeze(
   PALM_BASE_ANGLES.map((ang, idx) => Object.freeze({
@@ -52,8 +52,10 @@ const PALM_FRONDS = Object.freeze(
   }))
 );
 
-// Offscreen-кэш фасадов высоток и мип-кэш надписей на щитах и арках
+// Offscreen-кэши фасадов высоток, фоновых небоскрёбов, статичных пропов и мип-кэш надписей
 let cityBuildingFacades = null;
+let cityBgBuildingSprites = null;
+let propSpriteAtlas = null;
 const signLabelCache = new Map();
 
 // Переиспользуемые scratch-буферы (0 аллокаций в горячем цикле отрисовки)
@@ -80,93 +82,433 @@ const _archLayout = {
 };
 
 /**
- * Однократная генерация предзапечённых фасадов 6 вариантов 3D-высоток
- * (этажность, карниз, витрины и неоновый пояс 1:1 синхронизированы с боковой 3D-стеной).
+ * Добавляет четырёхугольник в текущий открытый путь (для пакетного fill() без лишних draw calls)
+ */
+function traceQuad(ctx, x1, y1, x2, y2, x3, y3, x4, y4) {
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.lineTo(x3, y3);
+  ctx.lineTo(x4, y4);
+  ctx.closePath();
+}
+
+/**
+ * Отрисовка текстуры спрайта с аппаратной обрезкой по линии гребня холма (clipY) через 9-аргументный drawImage.
+ * Полностью исключает дорогие вызовы ctx.save() / ctx.clip() / ctx.restore() при проезде холмов.
+ */
+function drawCroppedSprite(ctx, tex, drawX, drawY, drawW, drawH, clipY, hasClip) {
+  if (drawW <= 0.4 || drawH <= 0.4) return;
+  if (!hasClip || drawY + drawH <= clipY + 0.5) {
+    ctx.drawImage(tex, drawX, drawY, drawW, drawH);
+    return;
+  }
+  const visibleH = clipY - drawY;
+  if (visibleH <= 0.4) return;
+  const srcH = Math.max(1, (visibleH / drawH) * tex.height);
+  ctx.drawImage(tex, 0, 0, tex.width, srcH, drawX, drawY, drawW, visibleH);
+}
+
+/**
+ * Однократная генерация предзапечённых фасадов 6 вариантов 3D-высоток и объединённых спрайтов 2-го слоя
+ * (с уже впечённой атмосферной дымкой, шпилем и маячком — 1 drawImage вместо 4 вызовов).
  */
 function ensureBuildingFacadeCaches() {
-  if (cityBuildingFacades) return;
+  if (cityBuildingFacades && cityBgBuildingSprites) return;
 
   try {
-    const facades = [];
-    for (let v = 0; v < CITY_BUILDING_SPECS.length; v++) {
-      const spec = CITY_BUILDING_SPECS[v];
-      const bc = document.createElement('canvas');
-      bc.width = CITY_FACADE_W;
-      bc.height = CITY_FACADE_H;
-      const bctx = bc.getContext('2d');
-      if (bctx) {
-        bctx.fillStyle = spec.body;
-        bctx.fillRect(0, 0, CITY_FACADE_W, CITY_FACADE_H);
+    if (!cityBuildingFacades) {
+      const facades = [];
+      for (let v = 0; v < CITY_BUILDING_SPECS.length; v++) {
+        const spec = CITY_BUILDING_SPECS[v];
+        const bc = document.createElement('canvas');
+        bc.width = CITY_FACADE_W;
+        bc.height = CITY_FACADE_H;
+        const bctx = bc.getContext('2d');
+        if (bctx) {
+          bctx.fillStyle = spec.body;
+          bctx.fillRect(0, 0, CITY_FACADE_W, CITY_FACADE_H);
 
-        // Вертикальные архитектурные рёбра по краям фасада
-        bctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
-        bctx.fillRect(0, 0, 5, CITY_FACADE_H);
-        bctx.fillRect(CITY_FACADE_W - 5, 0, 5, CITY_FACADE_H);
+          // Вертикальные архитектурные рёбра по краям фасада
+          bctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+          bctx.fillRect(0, 0, 5, CITY_FACADE_H);
+          bctx.fillRect(CITY_FACADE_W - 5, 0, 5, CITY_FACADE_H);
 
-        // Неоновый карниз крыши (0..0.032 высоты — точно стыкуется с боковой стеной)
-        const corniceH = Math.round(CITY_FACADE_H * 0.032);
-        bctx.fillStyle = spec.accent;
-        bctx.fillRect(0, 0, CITY_FACADE_W, corniceH);
-        bctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-        bctx.fillRect(4, 1, CITY_FACADE_W - 8, 1.5);
+          // Неоновый карниз крыши (0..0.032 высоты — точно стыкуется с боковой стеной)
+          const corniceH = Math.round(CITY_FACADE_H * 0.032);
+          bctx.fillStyle = spec.accent;
+          bctx.fillRect(0, 0, CITY_FACADE_W, corniceH);
+          bctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+          bctx.fillRect(4, 1, CITY_FACADE_W - 8, 1.5);
 
-        // Неоновая горизонтальная лента над первым этажом (0.81..0.845 высоты — встык с боковой стеной)
-        const bandTop = Math.round(CITY_FACADE_H * 0.81);
-        const bandH = Math.max(5, Math.round(CITY_FACADE_H * 0.035));
-        bctx.fillStyle = '#070214';
-        bctx.fillRect(4, bandTop - 2, CITY_FACADE_W - 8, bandH + 4);
-        bctx.fillStyle = spec.accent;
-        bctx.fillRect(6, bandTop, CITY_FACADE_W - 12, bandH);
+          // Неоновая горизонтальная лента над первым этажом (0.81..0.845 высоты — встык с боковой стеной)
+          const bandTop = Math.round(CITY_FACADE_H * 0.81);
+          const bandH = Math.max(5, Math.round(CITY_FACADE_H * 0.035));
+          bctx.fillStyle = '#070214';
+          bctx.fillRect(4, bandTop - 2, CITY_FACADE_W - 8, bandH + 4);
+          bctx.fillStyle = spec.accent;
+          bctx.fillRect(6, bandTop, CITY_FACADE_W - 12, bandH);
 
-        // Тёмный цоколь первого этажа и витрины (0.87..1.00 высоты — встык с боковой стеной)
-        const plinthY = Math.round(CITY_FACADE_H * 0.87);
-        const shopTop = Math.round(CITY_FACADE_H * 0.905);
-        const shopH = Math.round(CITY_FACADE_H * 0.07);
-        bctx.fillStyle = '#060212';
-        bctx.fillRect(0, plinthY, CITY_FACADE_W, CITY_FACADE_H - plinthY);
-        bctx.fillStyle = 'rgba(0, 240, 255, 0.28)';
-        bctx.fillRect(10, shopTop, 30, shopH);
-        bctx.fillRect(CITY_FACADE_W - 40, shopTop, 30, shopH);
+          // Тёмный цоколь первого этажа и витрины (0.87..1.00 высоты — встык с боковой стеной)
+          const plinthY = Math.round(CITY_FACADE_H * 0.87);
+          const shopTop = Math.round(CITY_FACADE_H * 0.905);
+          const shopH = Math.round(CITY_FACADE_H * 0.07);
+          bctx.fillStyle = '#060212';
+          bctx.fillRect(0, plinthY, CITY_FACADE_W, CITY_FACADE_H - plinthY);
+          bctx.fillStyle = 'rgba(0, 240, 255, 0.28)';
+          bctx.fillRect(10, shopTop, 30, shopH);
+          bctx.fillRect(CITY_FACADE_W - 40, shopTop, 30, shopH);
 
-        // Сетка горящих окон по этажам: строго spec.rows в диапазоне 0.11..0.76 (пиксель-в-пиксель с боковой стеной)
-        const cols = v % 2 === 0 ? 4 : 3;
-        const padX = 11;
-        const colStep = (CITY_FACADE_W - padX * 2) / cols;
-        const winW = Math.max(8, colStep * 0.62);
-        const rowCount = spec.rows;
-        const vStart = 0.11;
-        const vEnd = 0.76;
-        const vStep = (vEnd - vStart) / rowCount;
-        const winH = CITY_FACADE_H * vStep * 0.50;
+          // Сетка горящих окон по этажам: строго spec.rows в диапазоне 0.11..0.76 (пиксель-в-пиксель с боковой стеной)
+          const cols = v % 2 === 0 ? 4 : 3;
+          const padX = 11;
+          const colStep = (CITY_FACADE_W - padX * 2) / cols;
+          const winW = Math.max(8, colStep * 0.62);
+          const rowCount = spec.rows;
+          const vStart = 0.11;
+          const vEnd = 0.76;
+          const vStep = (vEnd - vStart) / rowCount;
+          const winH = CITY_FACADE_H * vStep * 0.50;
 
-        for (let r = 0; r < rowCount; r++) {
-          const wy = CITY_FACADE_H * (vStart + r * vStep);
-          const rowDefaultColor = ((r + v) % 3 === 0) ? spec.winB : spec.winA;
-          for (let c = 0; c < cols; c++) {
-            const seed = (r * 7 + c * 13 + v * 5) % 11;
-            const wx = padX + c * colStep + (colStep - winW) * 0.5;
-            if (seed < 2) {
-              bctx.fillStyle = 'rgba(10, 4, 24, 0.72)';
+          for (let r = 0; r < rowCount; r++) {
+            const wy = CITY_FACADE_H * (vStart + r * vStep);
+            const rowDefaultColor = ((r + v) % 3 === 0) ? spec.winB : spec.winA;
+            for (let c = 0; c < cols; c++) {
+              const seed = (r * 7 + c * 13 + v * 5) % 11;
+              const wx = padX + c * colStep + (colStep - winW) * 0.5;
+              if (seed < 2) {
+                bctx.fillStyle = 'rgba(10, 4, 24, 0.72)';
+                bctx.globalAlpha = 1.0;
+              } else {
+                bctx.fillStyle = seed === 9 ? spec.winB : rowDefaultColor;
+                bctx.globalAlpha = r % 2 === 0 ? 0.64 : 0.48;
+              }
+              bctx.fillRect(wx, wy, winW, winH);
               bctx.globalAlpha = 1.0;
-            } else {
-              bctx.fillStyle = seed === 9 ? spec.winB : rowDefaultColor;
-              bctx.globalAlpha = r % 2 === 0 ? 0.64 : 0.48;
             }
-            bctx.fillRect(wx, wy, winW, winH);
-            bctx.globalAlpha = 1.0;
           }
         }
+        facades.push(bc);
       }
-      facades.push(bc);
+      cityBuildingFacades = facades;
     }
-    cityBuildingFacades = facades;
+
+    if (!cityBgBuildingSprites && cityBuildingFacades) {
+      const bgSprites = [];
+      for (let v = 0; v < CITY_BUILDING_SPECS.length; v++) {
+        const spec = CITY_BUILDING_SPECS[v];
+        const facade = cityBuildingFacades[v];
+        const bodyHUnits = spec.hMult * 1.55;
+        const spireUnits = spec.spire > 0 ? spec.spire * 1.35 : 0;
+        const beaconPadUnits = spec.spire > 0 ? 0.08 : 0;
+        const totalUnits = bodyHUnits + spireUnits + beaconPadUnits;
+        const bodyPxH = CITY_FACADE_H;
+        const spirePxH = Math.round((spireUnits / bodyHUnits) * bodyPxH);
+        const topPadPx = spec.spire > 0 ? 8 : 0;
+        const totalPxH = bodyPxH + spirePxH + topPadPx;
+
+        const c = document.createElement('canvas');
+        c.width = CITY_FACADE_W;
+        c.height = totalPxH;
+        const g = c.getContext('2d');
+        if (g) {
+          const bodyTopY = spirePxH + topPadPx;
+          g.drawImage(facade, 0, bodyTopY, CITY_FACADE_W, bodyPxH);
+
+          // Мягкая ночная атмосферная дымка отделяет 2-й план от ближайших 3D-зданий (впечена 1 раз)
+          g.fillStyle = 'rgba(14, 5, 36, 0.36)';
+          g.fillRect(0, bodyTopY, CITY_FACADE_W, bodyPxH);
+
+          if (spec.spire > 0 && spirePxH > 0) {
+            const sx = CITY_FACADE_W * 0.5;
+            const spireW = Math.max(2, CITY_FACADE_W * 0.034);
+            g.fillStyle = '#201042';
+            g.fillRect(sx - spireW * 0.5, topPadPx, spireW, spirePxH);
+            const beaconR = Math.max(2.2, CITY_FACADE_W * 0.030);
+            g.fillStyle = '#ff2a85';
+            g.beginPath();
+            g.arc(sx, topPadPx, beaconR, 0, Math.PI * 2);
+            g.fill();
+          }
+        }
+
+        bgSprites.push({
+          canvas: c,
+          wUnits: spec.wMult * 1.45,
+          hUnits: totalUnits
+        });
+      }
+      cityBgBuildingSprites = bgSprites;
+    }
   } catch (e) {
     cityBuildingFacades = null;
+    cityBgBuildingSprites = null;
   }
 }
 
 /**
- * Однократно запекает надпись дорожного баннера/арки в цепочку из 5 мип-уровней (96 -> 48 -> 24 -> 12 -> 6 px).
+ * Запекает спрайт пальмы (левый или правый наклон) в заданном масштабе unitPx (заменяет 9 кривых Безье на 1 drawImage)
+ */
+function buildPalmSprite(isLeftSide, unitPx, isLowMip) {
+  const halfWUnits = 0.52;
+  const topHUnits = 1.18;
+  const botPadUnits = 0.04;
+  const wUnits = halfWUnits * 2;
+  const hUnits = topHUnits + botPadUnits;
+
+  const c = document.createElement('canvas');
+  c.width = Math.max(16, Math.ceil(wUnits * unitPx));
+  c.height = Math.max(16, Math.ceil(hUnits * unitPx));
+  const g = c.getContext('2d');
+  if (!g) return null;
+
+  const destX = halfWUnits * unitPx;
+  const destY = topHUnits * unitPx;
+  const trunkW = Math.max(isLowMip ? 2.4 : 2.8, unitPx * (isLowMip ? 0.066 : 0.056));
+  const trunkH = unitPx * 0.85;
+  const topX = destX + (isLeftSide ? -unitPx * 0.06 : unitPx * 0.06);
+  const topY = destY - trunkH;
+  const rimSide = isLeftSide ? 1 : -1;
+
+  // Ночной фиолетово-древесный ствол
+  g.strokeStyle = '#3b1c3e';
+  g.lineWidth = trunkW;
+  g.lineCap = 'round';
+  g.beginPath();
+  g.moveTo(destX, destY);
+  g.quadraticCurveTo(destX, destY - trunkH * 0.55, topX, topY);
+  g.stroke();
+
+  // Мягкий закатный кант вдоль внутренней стороны ствола
+  const rimShift = rimSide * trunkW * 0.30;
+  g.strokeStyle = 'rgba(182, 66, 134, 0.52)';
+  g.lineWidth = Math.max(1.0, trunkW * 0.24);
+  g.beginPath();
+  g.moveTo(destX + rimShift, destY);
+  g.quadraticCurveTo(destX + rimShift, destY - trunkH * 0.55, topX + rimShift * 0.85, topY);
+  g.stroke();
+
+  const leafLen = unitPx * 0.36;
+  const frondWidth = Math.max(isLowMip ? 1.8 : 2.0, trunkW * 0.65);
+
+  // Глубокий теневой подслой кроны
+  g.strokeStyle = '#0c2348';
+  g.lineWidth = Math.max(1.5, trunkW * 0.62);
+  g.beginPath();
+  for (let i = 0; i < PALM_FRONDS.length; i++) {
+    const f = PALM_FRONDS[i];
+    const lx = topX + f.shCos * leafLen * 0.92;
+    const ly = topY + f.shSin * leafLen * 0.62 + leafLen * 0.24;
+    g.moveTo(topX, topY + trunkW * 0.35);
+    g.quadraticCurveTo((topX + lx) * 0.5, topY - leafLen * 0.08, lx, ly);
+  }
+  g.stroke();
+
+  // Сочная изумрудно-бирюзовая крона
+  g.lineWidth = frondWidth;
+  for (let i = 0; i < PALM_FRONDS.length; i++) {
+    const f = PALM_FRONDS[i];
+    const lx = topX + f.cos * leafLen;
+    const ly = topY + f.sin * leafLen * 0.65 + leafLen * 0.18;
+    g.strokeStyle = f.color;
+    g.beginPath();
+    g.moveTo(topX, topY);
+    g.quadraticCurveTo((topX + lx) * 0.5, topY - leafLen * 0.18, lx, ly);
+    g.stroke();
+  }
+
+  return {
+    canvas: c,
+    anchorXUnits: halfWUnits,
+    anchorYUnits: topHUnits,
+    wUnits,
+    hUnits
+  };
+}
+
+/**
+ * Запекает опору и плафон уличного фонаря (левая или правая обочина) в offscreen-спрайт
+ */
+function buildLampSprite(isLeftSide, unitPx, isLowMip) {
+  const halfWUnits = 0.28;
+  const topHUnits = 0.86;
+  const botPadUnits = 0.02;
+  const wUnits = halfWUnits * 2;
+  const hUnits = topHUnits + botPadUnits;
+
+  const c = document.createElement('canvas');
+  c.width = Math.max(12, Math.ceil(wUnits * unitPx));
+  c.height = Math.max(16, Math.ceil(hUnits * unitPx));
+  const g = c.getContext('2d');
+  if (!g) return null;
+
+  const destX = halfWUnits * unitPx;
+  const destY = topHUnits * unitPx;
+  const poleW = Math.max(isLowMip ? 1.8 : 2.2, unitPx * (isLowMip ? 0.036 : 0.029));
+  const poleH = unitPx * 0.78;
+  const armDir = isLeftSide ? 1 : -1;
+  const armLen = unitPx * 0.18 * armDir;
+
+  g.strokeStyle = '#8d99ae';
+  g.lineWidth = poleW;
+  g.beginPath();
+  g.moveTo(destX, destY);
+  g.lineTo(destX, destY - poleH);
+  g.lineTo(destX + armLen, destY - poleH);
+  g.stroke();
+
+  const lampR = Math.max(isLowMip ? 1.9 : 2.4, unitPx * (isLowMip ? 0.040 : 0.033));
+  g.fillStyle = '#00f0ff';
+  g.beginPath();
+  g.arc(destX + armLen, destY - poleH, lampR, 0, Math.PI * 2);
+  g.fill();
+
+  return {
+    canvas: c,
+    anchorXUnits: halfWUnits,
+    anchorYUnits: topHUnits,
+    wUnits,
+    hUnits
+  };
+}
+
+/**
+ * Запекает рекламный щит «TURBO 90» с 3D-гранью и опорами в offscreen-спрайт
+ */
+function buildBillboardSprite(isLeftSide, unitPx) {
+  const halfWUnits = 0.36;
+  const topHUnits = 0.68;
+  const botPadUnits = 0.02;
+  const wUnits = halfWUnits * 2;
+  const hUnits = topHUnits + botPadUnits;
+
+  const c = document.createElement('canvas');
+  c.width = Math.max(20, Math.ceil(wUnits * unitPx));
+  c.height = Math.max(20, Math.ceil(hUnits * unitPx));
+  const g = c.getContext('2d');
+  if (!g) return null;
+
+  const destX = halfWUnits * unitPx;
+  const destY = topHUnits * unitPx;
+  const boardW = unitPx * 0.56;
+  const boardH = unitPx * 0.30;
+  const legH = unitPx * 0.34;
+  const bx = destX - boardW * 0.5;
+  const by = destY - legH - boardH;
+  const depthW = Math.max(1.2, boardW * 0.08);
+  const sideSign = isLeftSide ? -1 : 1;
+
+  g.fillStyle = '#4a4e69';
+  const legW = Math.max(1.6, boardW * 0.08);
+  g.fillRect(bx + boardW * 0.2, destY - legH, legW, legH);
+  g.fillRect(bx + boardW * 0.72, destY - legH, legW, legH);
+
+  const outerEdgeX = sideSign < 0 ? bx : (bx + boardW);
+  fillQuad(g, outerEdgeX, by, outerEdgeX + sideSign * depthW, by + depthW * 0.35, outerEdgeX + sideSign * depthW, by + boardH + depthW * 0.35, outerEdgeX, by + boardH, '#090117');
+  fillQuad(g, bx, by, bx + boardW, by, bx + boardW + (sideSign > 0 ? depthW : 0), by - depthW * 0.22, bx + (sideSign < 0 ? -depthW : 0), by - depthW * 0.22, '#2b0959');
+
+  g.fillStyle = '#14042e';
+  g.fillRect(bx, by, boardW, boardH);
+  g.strokeStyle = '#ff2a85';
+  g.lineWidth = Math.max(1.2, unitPx * 0.015);
+  g.strokeRect(bx, by, boardW, boardH);
+
+  g.fillStyle = '#ffbe0b';
+  g.font = `900 ${Math.round(boardH * 0.42)}px sans-serif`;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText('TURBO 90', destX, by + boardH * 0.52, boardW * 0.84);
+
+  return {
+    canvas: c,
+    anchorXUnits: halfWUnits,
+    anchorYUnits: topHUnits,
+    wUnits,
+    hUnits
+  };
+}
+
+/**
+ * Запекает знак опасного поворота (шеврон влево/вправо с 3D-гранью и опорой) в offscreen-спрайт
+ */
+function buildChevronSprite(isRightArrow, isLeftSide, unitPx) {
+  const halfWUnits = 0.16;
+  const topHUnits = 0.44;
+  const botPadUnits = 0.02;
+  const wUnits = halfWUnits * 2;
+  const hUnits = topHUnits + botPadUnits;
+
+  const c = document.createElement('canvas');
+  c.width = Math.max(14, Math.ceil(wUnits * unitPx));
+  c.height = Math.max(18, Math.ceil(hUnits * unitPx));
+  const g = c.getContext('2d');
+  if (!g) return null;
+
+  const destX = halfWUnits * unitPx;
+  const destY = topHUnits * unitPx;
+  const signW = unitPx * 0.22;
+  const signH = unitPx * 0.18;
+  const legH = unitPx * 0.22;
+  const sx = destX - signW * 0.5;
+  const sy = destY - legH - signH;
+  const depthW = Math.max(1.4, signW * 0.10);
+  const sideSign = isLeftSide ? -1 : 1;
+
+  g.fillStyle = '#6c757d';
+  g.fillRect(destX - Math.max(1.5, signW * 0.08), destY - legH, Math.max(3, signW * 0.16), legH);
+
+  const outerEdgeX = sideSign < 0 ? sx : (sx + signW);
+  fillQuad(g, outerEdgeX, sy, outerEdgeX + sideSign * depthW, sy + depthW * 0.35, outerEdgeX + sideSign * depthW, sy + signH + depthW * 0.35, outerEdgeX, sy + signH, '#090117');
+
+  g.fillStyle = '#140326';
+  g.fillRect(sx, sy, signW, signH);
+  g.strokeStyle = '#ffbe0b';
+  g.lineWidth = Math.max(1.2, unitPx * 0.013);
+  g.strokeRect(sx, sy, signW, signH);
+
+  const dir = isRightArrow ? 1 : -1;
+  g.strokeStyle = '#ff2a85';
+  g.lineWidth = Math.max(2.0, signH * 0.16);
+  g.beginPath();
+  g.moveTo(destX - dir * signW * 0.18, sy + signH * 0.24);
+  g.lineTo(destX + dir * signW * 0.18, sy + signH * 0.50);
+  g.lineTo(destX - dir * signW * 0.18, sy + signH * 0.76);
+  g.stroke();
+
+  return {
+    canvas: c,
+    anchorXUnits: halfWUnits,
+    anchorYUnits: topHUnits,
+    wUnits,
+    hUnits
+  };
+}
+
+/**
+ * Однократно генерирует 2-уровневый мип-атлас статичных дорожных спрайтов
+ * (сокращает нагрузку векторного рендера пальм, фонарей и щитов в 6–10 раз на слабых устройствах).
+ */
+function ensurePropSpriteAtlas() {
+  if (propSpriteAtlas) return propSpriteAtlas;
+
+  try {
+    propSpriteAtlas = {
+      palmHi: [buildPalmSprite(true, 128, false), buildPalmSprite(false, 128, false)],
+      palmLo: [buildPalmSprite(true, 44, true), buildPalmSprite(false, 44, true)],
+      lampHi: [buildLampSprite(true, 128, false), buildLampSprite(false, 128, false)],
+      lampLo: [buildLampSprite(true, 44, true), buildLampSprite(false, 44, true)],
+      billboardHi: [buildBillboardSprite(true, 176), buildBillboardSprite(false, 176)],
+      billboardLo: [buildBillboardSprite(true, 64), buildBillboardSprite(false, 64)],
+      chevronRight: [buildChevronSprite(true, true, 128), buildChevronSprite(true, false, 128)],
+      chevronLeft: [buildChevronSprite(false, true, 128), buildChevronSprite(false, false, 128)]
+    };
+  } catch (e) {
+    propSpriteAtlas = null;
+  }
+  return propSpriteAtlas;
+}
+
+/**
+ * Однократно запекает надпись дорожной арки в цепочку из 5 мип-уровней (96 -> 48 -> 24 -> 12 -> 6 px).
  * Исключает ежекадровую растеризацию шрифта на CPU и квантование глифов fillText при масштабировании в 3D.
  */
 function getSignLabelMipEntry(key, text, color) {
@@ -226,7 +568,7 @@ function getSignLabelMipEntry(key, text, color) {
 }
 
 /**
- * Субпиксельная отрисовка текста на 3D-объектах мира (арках и рекламных щитах) через мип-спрайт
+ * Субпиксельная отрисовка текста на 3D-арках через мип-спрайт
  */
 function drawWorldSignText(ctx, key, text, color, centerX, centerY, targetFontPx, maxWidth, alpha = 1) {
   if (alpha <= 0.01 || targetFontPx < 0.9 || maxWidth <= 2) return;
@@ -265,11 +607,14 @@ function drawWorldSignText(ctx, key, text, color, centerX, centerY, targetFontPx
 export function renderGuardrail(ctx, seg, distRatio = 0, drawShadow = true) {
   if (!seg.guardrailLeft && !seg.guardrailRight) return;
 
-  // Плавное проявление отбойников из дымки горизонта на дальних 20% DRAW_DISTANCE
+  // Плавное проявление отбойников из дымки горизонта на дальних 20% активной дальности
   const horizonFade = distRatio > 0.80 ? MathUtil.clamp((1 - distRatio) / 0.20, 0, 1) : 1;
   if (horizonFade <= 0.01) return;
 
   const LOGICAL_WIDTH = state.logicalWidth;
+  const profile = getActiveRenderProfile();
+  const isLowTier = profile.tier === 'low';
+
   const x1 = seg.p1.screen.x;
   const y1 = seg.p1.screen.y;
   const w1 = seg.p1.screen.w;
@@ -277,7 +622,7 @@ export function renderGuardrail(ctx, seg, distRatio = 0, drawShadow = true) {
   const y2 = seg.p2.screen.y;
   const w2 = seg.p2.screen.w;
 
-  if (w1 < 1.2 || w2 <= 0.5) return;
+  if (w1 < (isLowTier ? 2.2 : 1.2) || w2 <= 0.5) return;
 
   const segments = state.segments;
   const totalSegs = segments.length;
@@ -333,14 +678,14 @@ export function renderGuardrail(ctx, seg, distRatio = 0, drawShadow = true) {
     // Если даже верхняя кромка барьера ниже гребня ближнего холма — отбойник полностью скрыт
     if (hasClipLimit && minTopY >= clipY - 0.2) continue;
 
-    // Включаем stencil/rect clip ТОЛЬКО когда секция реально пересекает линию горизонта рельефа
+    // Включаем rect clip ТОЛЬКО когда секция реально пересекает линию горизонта рельефа
     const needsClip = hasClipLimit && maxBotY > clipY + 0.5;
     if (needsClip) {
       beginHorizonClip(ctx, clipY);
     }
 
-    // Тень на обочине рисуется только на видимом склоне полотна (y1 > y2) и вблизи/на средней дистанции
-    if (drawShadow && y1 > y2 + 0.3 && w1 >= 10) {
+    // Тень на обочине рисуется только на видимом склоне полотна и пропускается на профиле Low
+    if (drawShadow && !isLowTier && y1 > y2 + 0.3 && w1 >= 10) {
       fillQuad(
         ctx,
         gx1 - dir * w1 * 0.03, y1,
@@ -351,7 +696,7 @@ export function renderGuardrail(ctx, seg, distRatio = 0, drawShadow = true) {
       );
     }
 
-    if (w1 >= 8) {
+    if (w1 >= (isLowTier ? 14 : 8)) {
       const postW = Math.max(1.8, w1 * 0.034);
       ctx.fillStyle = '#334155';
       ctx.fillRect(gx1 - postW * 0.5, beamTop1, postW, y1 - beamTop1);
@@ -359,7 +704,9 @@ export function renderGuardrail(ctx, seg, distRatio = 0, drawShadow = true) {
 
     renderPolygon(ctx, gx1, beamBot1, gx1, y1 - h1 * 0.24, gx2, y2 - h2 * 0.24, gx2, beamBot2, railLowerColor);
     renderPolygon(ctx, gx1, beamTop1, gx1, beamBot1, gx2, beamBot2, gx2, beamTop2, railColor);
-    renderPolygon(ctx, gx1, beamTop1, gxOuter1, beamTop1, gxOuter2, beamTop2, gx2, beamTop2, railTopColor);
+    if (!isLowTier || w1 >= 14) {
+      renderPolygon(ctx, gx1, beamTop1, gxOuter1, beamTop1, gxOuter2, beamTop2, gx2, beamTop2, railTopColor);
+    }
 
     if (needsClip) {
       ctx.restore();
@@ -399,14 +746,17 @@ function computeArchLayout(destX, destY, roadHalfPx, isStartFinish) {
   return L;
 }
 
-function renderOverheadArchPillars(ctx, destX, destY, roadHalfPx, isStartFinish, drawShadow = true) {
+function renderOverheadArchPillars(ctx, destX, destY, roadHalfPx, isStartFinish, drawShadow = true, isLowTier = false) {
   const L = computeArchLayout(destX, destY, roadHalfPx, isStartFinish);
   if (L.archH < 3 || destY < -40 || L.topY > LOGICAL_HEIGHT + 40) return;
 
-  if (drawShadow) {
+  if (drawShadow && !isLowTier) {
     const shadowLen = roadHalfPx * 0.20;
-    fillQuad(ctx, L.leftOuterX, destY, L.leftInnerX + L.sideDepthW, destY, L.leftInnerX + L.sideDepthW + L.towerW * 0.25, destY + shadowLen, L.leftOuterX - L.towerW * 0.15, destY + shadowLen, 'rgba(6, 2, 16, 0.45)');
-    fillQuad(ctx, L.rightInnerX - L.sideDepthW, destY, L.rightOuterX, destY, L.rightOuterX + L.towerW * 0.15, destY + shadowLen, L.rightInnerX - L.sideDepthW - L.towerW * 0.25, destY + shadowLen, 'rgba(6, 2, 16, 0.45)');
+    ctx.fillStyle = 'rgba(6, 2, 16, 0.45)';
+    ctx.beginPath();
+    traceQuad(ctx, L.leftOuterX, destY, L.leftInnerX + L.sideDepthW, destY, L.leftInnerX + L.sideDepthW + L.towerW * 0.25, destY + shadowLen, L.leftOuterX - L.towerW * 0.15, destY + shadowLen);
+    traceQuad(ctx, L.rightInnerX - L.sideDepthW, destY, L.rightOuterX, destY, L.rightOuterX + L.towerW * 0.15, destY + shadowLen, L.rightInnerX - L.sideDepthW - L.towerW * 0.25, destY + shadowLen);
+    ctx.fill();
   }
 
   const baseW = L.towerW * 1.42;
@@ -416,25 +766,32 @@ function renderOverheadArchPillars(ctx, destX, destY, roadHalfPx, isStartFinish,
   ctx.fillRect(L.rightTowerCenterX - baseW * 0.5, destY - baseH, baseW, baseH);
 
   if (L.sideDepthW > 1.5) {
-    fillQuad(ctx, L.leftInnerX, L.topY + L.bannerH, L.leftInnerX + L.sideDepthW, L.topY + L.bannerH + L.sideDepthW * 0.45, L.leftInnerX + L.sideDepthW, destY - L.sideDepthW * 0.35, L.leftInnerX, destY, L.sideShadeColor);
-    fillQuad(ctx, L.rightInnerX - L.sideDepthW, L.topY + L.bannerH + L.sideDepthW * 0.45, L.rightInnerX, L.topY + L.bannerH, L.rightInnerX, destY, L.rightInnerX - L.sideDepthW, destY - L.sideDepthW * 0.35, L.sideShadeColor);
+    ctx.fillStyle = L.sideShadeColor;
+    ctx.beginPath();
+    traceQuad(ctx, L.leftInnerX, L.topY + L.bannerH, L.leftInnerX + L.sideDepthW, L.topY + L.bannerH + L.sideDepthW * 0.45, L.leftInnerX + L.sideDepthW, destY - L.sideDepthW * 0.35, L.leftInnerX, destY);
+    traceQuad(ctx, L.rightInnerX - L.sideDepthW, L.topY + L.bannerH + L.sideDepthW * 0.45, L.rightInnerX, L.topY + L.bannerH, L.rightInnerX, destY, L.rightInnerX - L.sideDepthW, destY - L.sideDepthW * 0.35);
+    ctx.fill();
   }
 
-  for (let t = 0; t < 2; t++) {
-    const tx = t === 0 ? L.leftOuterX : L.rightOuterX;
-    ctx.fillStyle = L.darkFrameColor;
-    ctx.fillRect(tx, L.topY, L.towerW, L.archH);
+  // Пакетная заливка и обводка обеих стоек арки
+  ctx.fillStyle = L.darkFrameColor;
+  ctx.fillRect(L.leftOuterX, L.topY, L.towerW, L.archH);
+  ctx.fillRect(L.rightOuterX, L.topY, L.towerW, L.archH);
 
-    ctx.strokeStyle = L.accentColor;
-    ctx.lineWidth = L.lineW;
-    ctx.strokeRect(tx, L.topY, L.towerW, L.archH);
+  ctx.strokeStyle = L.accentColor;
+  ctx.lineWidth = L.lineW;
+  ctx.strokeRect(L.leftOuterX, L.topY, L.towerW, L.archH);
+  ctx.strokeRect(L.rightOuterX, L.topY, L.towerW, L.archH);
 
-    if (L.towerW >= 6 && L.archH > 22) {
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
-      ctx.lineWidth = Math.max(1, L.lineW * 0.65);
-      ctx.beginPath();
-      const steps = 4;
-      const stepH = (L.archH - L.bannerH) / steps;
+  // Решётка жёсткости внутри стоек (единый пакетный stroke на обе опоры)
+  if (!isLowTier && L.towerW >= 6 && L.archH > 22) {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+    ctx.lineWidth = Math.max(1, L.lineW * 0.65);
+    ctx.beginPath();
+    const steps = 4;
+    const stepH = (L.archH - L.bannerH) / steps;
+    for (let t = 0; t < 2; t++) {
+      const tx = t === 0 ? L.leftOuterX : L.rightOuterX;
       for (let s = 0; s < steps; s++) {
         const sy1 = L.bannerBottomY + s * stepH;
         const sy2 = sy1 + stepH;
@@ -446,11 +803,11 @@ function renderOverheadArchPillars(ctx, destX, destY, roadHalfPx, isStartFinish,
           ctx.lineTo(tx + L.lineW, sy2);
         }
       }
-      ctx.stroke();
     }
+    ctx.stroke();
   }
 
-  // Угловые раскосы жёсткости между стойками и верхней балкой арки
+  // Угловые раскосы жёсткости между стойками и верхней балкой (1 fill + 1 stroke на оба раскоса)
   const gussetSpan = Math.min(roadHalfPx * 0.20, L.bannerH * 1.15);
   const gussetDrop = L.bannerH * 0.85;
   if (gussetSpan > 4) {
@@ -463,14 +820,12 @@ function renderOverheadArchPillars(ctx, destX, destY, roadHalfPx, isStartFinish,
     ctx.lineTo(L.leftInnerX + gussetSpan, L.bannerBottomY - 1);
     ctx.lineTo(L.leftInnerX, L.bannerBottomY + gussetDrop);
     ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
 
-    ctx.beginPath();
     ctx.moveTo(L.rightInnerX, L.bannerBottomY - 1);
     ctx.lineTo(L.rightInnerX - gussetSpan, L.bannerBottomY - 1);
     ctx.lineTo(L.rightInnerX, L.bannerBottomY + gussetDrop);
     ctx.closePath();
+
     ctx.fill();
     ctx.stroke();
   }
@@ -499,7 +854,8 @@ export function renderOverheadArchPillarsClipped(ctx, scale, destX, destY, clipY
   const prevAlpha = ctx.globalAlpha;
   if (archFade < 0.999) ctx.globalAlpha = prevAlpha * archFade;
 
-  renderOverheadArchPillars(ctx, destX, destY, roadHalfPx, isStartFinish, drawShadow);
+  const isLowTier = getActiveRenderProfile().tier === 'low';
+  renderOverheadArchPillars(ctx, destX, destY, roadHalfPx, isStartFinish, drawShadow, isLowTier);
 
   ctx.globalAlpha = prevAlpha;
   if (needsClip) ctx.restore();
@@ -511,6 +867,7 @@ export function renderOverheadArchBeam(ctx, scale, destX, destY, clipY, isStartF
   if (archFade <= 0.01) return;
 
   const LOGICAL_WIDTH = state.logicalWidth;
+  const profile = getActiveRenderProfile();
   const roadHalfPx = scale * ROAD_WIDTH * PROJ_HALF_WIDTH;
   const horizontalBound = roadHalfPx * 1.55;
   if (roadHalfPx < 1.2 || destX + horizontalBound < -48 || destX - horizontalBound > LOGICAL_WIDTH + 48) {
@@ -544,18 +901,24 @@ export function renderOverheadArchBeam(ctx, scale, destX, destY, clipY, isStartF
   ctx.fillStyle = L.darkFrameColor;
   ctx.fillRect(beamLeftX, L.topY, beamWidth, L.bannerH);
 
-  // Пропорциональная толщина канта не перекрывает тёмное поле баннера на дальних дистанциях
+  // Шахматный кант старта/финиша рисуется за 1 пакетный path поверх тёмного поля балки (вместо 32 fillRect)
   const trimH = Math.max(0.5, L.bannerH * 0.15);
   if (isStartFinish) {
     if (L.bannerH >= 3.5) {
       const checkCols = 16;
       const cellW = beamWidth / checkCols;
+      const botTrimY = L.bannerBottomY - trimH;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
       for (let c = 0; c < checkCols; c++) {
-        ctx.fillStyle = c % 2 === 0 ? '#ffffff' : '#140326';
-        ctx.fillRect(beamLeftX + c * cellW, L.topY, cellW + 0.4, trimH);
-        ctx.fillStyle = c % 2 === 1 ? '#ffffff' : '#140326';
-        ctx.fillRect(beamLeftX + c * cellW, L.bannerBottomY - trimH, cellW + 0.4, trimH);
+        const cx = beamLeftX + c * cellW;
+        if (c % 2 === 0) {
+          ctx.rect(cx, L.topY, cellW + 0.4, trimH);
+        } else {
+          ctx.rect(cx, botTrimY, cellW + 0.4, trimH);
+        }
       }
+      ctx.fill();
     } else {
       ctx.fillStyle = '#cbd5e1';
       ctx.fillRect(beamLeftX, L.topY, beamWidth, trimH);
@@ -582,8 +945,8 @@ export function renderOverheadArchBeam(ctx, scale, destX, destY, clipY, isStartF
     drawLightHalo(ctx, L.rightTowerCenterX, beaconY, haloBaseR, L.secondaryColor, haloBaseR * 3.2, beaconStops, beaconHaloFade);
   }
 
-  // Деликатные анаморфные лучи на маячках арки рисуются строго на 3D-глубине арки (не просвечивают сквозь ближние авто)
-  if (distRatio < 0.36 && rawBeaconR >= 1.8 && (!hasClip || beaconY < clipY)) {
+  // Деликатные анаморфные лучи на маячках арки (отключаются на профиле Low)
+  if (profile.enableAnamorphic && distRatio < 0.36 && rawBeaconR >= 1.8 && (!hasClip || beaconY < clipY)) {
     const flareType = isStartFinish ? ANAMORPHIC_TYPE.AMBER : ANAMORPHIC_TYPE.PINK;
     const flareW = MathUtil.clamp(beaconR * 9.5, 22, 128);
     const flareH = MathUtil.clamp(beaconR * 1.2, 2.4, 11);
@@ -619,6 +982,10 @@ export function renderSpriteGroundShadow(ctx, sprite, scale, destX, destY, clipY
   if (scale <= 0 || destY > LOGICAL_HEIGHT + 24) return;
   if (sprite.type === 'city_building_3d' || sprite.type === 'city_building_bg') return;
 
+  // На профиле Low пропускаем декоративные тени придорожных пропов ради экономии проходов и клиппинга
+  const profile = getActiveRenderProfile();
+  if (profile.tier === 'low') return;
+
   const LOGICAL_WIDTH = state.logicalWidth;
   const roadHalfPx = scale * ROAD_WIDTH * PROJ_HALF_WIDTH;
   const unit = roadHalfPx * SPRITE_SCALE_RATIO;
@@ -647,8 +1014,11 @@ export function renderSpriteGroundShadow(ctx, sprite, scale, destX, destY, clipY
     const L = computeArchLayout(destX, destY, roadHalfPx, sprite.type === 'start_arch');
     if (L.archH >= 5) {
       const shadowLen = roadHalfPx * 0.20;
-      fillQuad(ctx, L.leftOuterX, destY, L.leftInnerX + L.sideDepthW, destY, L.leftInnerX + L.sideDepthW + L.towerW * 0.25, destY + shadowLen, L.leftOuterX - L.towerW * 0.15, destY + shadowLen, 'rgba(6, 2, 16, 0.45)');
-      fillQuad(ctx, L.rightInnerX - L.sideDepthW, destY, L.rightOuterX, destY, L.rightOuterX + L.towerW * 0.15, destY + shadowLen, L.rightInnerX - L.sideDepthW - L.towerW * 0.25, destY + shadowLen, 'rgba(6, 2, 16, 0.45)');
+      ctx.fillStyle = 'rgba(6, 2, 16, 0.45)';
+      ctx.beginPath();
+      traceQuad(ctx, L.leftOuterX, destY, L.leftInnerX + L.sideDepthW, destY, L.leftInnerX + L.sideDepthW + L.towerW * 0.25, destY + shadowLen, L.leftOuterX - L.towerW * 0.15, destY + shadowLen);
+      traceQuad(ctx, L.rightInnerX - L.sideDepthW, destY, L.rightOuterX, destY, L.rightOuterX + L.towerW * 0.15, destY + shadowLen, L.rightInnerX - L.sideDepthW - L.towerW * 0.25, destY + shadowLen);
+      ctx.fill();
     }
   } else if (sprite.type === 'palm') {
     if (unit >= 10) {
@@ -693,7 +1063,7 @@ export function renderSpriteGroundShadow(ctx, sprite, scale, destX, destY, clipY
 
 /**
  * Перспективная 3D-отрисовка здания первого слоя застройки вдоль проспекта (фронтальный фасад + объёмная боковая стена).
- * Поддерживает плавное отсечение ближней плоскости у камеры (MIN_BUILDING_CAM_Z) и точную 1/z-проекцию окон без «плавания».
+ * Простенки и этажи боковой стены объединяются в пакетные пути; детализация адаптируется под renderProfile.
  */
 export function render3DBuilding(ctx, sprite, farSeg, distRatio = 0) {
   if (!farSeg || farSeg.projectedFrame !== state.frameCounter) return;
@@ -706,6 +1076,9 @@ export function render3DBuilding(ctx, sprite, farSeg, distRatio = 0) {
 
   const trackLength = state.trackLength;
   if (trackLength <= 0) return;
+
+  const profile = getActiveRenderProfile();
+  const isLowTier = profile.tier === 'low';
 
   const depthSegs = sprite.depthSegs || 6;
   const depthZ = depthSegs * SEGMENT_LENGTH;
@@ -723,7 +1096,7 @@ export function render3DBuilding(ctx, sprite, farSeg, distRatio = 0) {
   const farRoadX = farSeg.p1.screen.x;
   const farRoadY = farSeg.p1.screen.y;
   const farRoadW = farSeg.p1.screen.w;
-  if (farScale <= 0 || farRoadW < 0.8) return;
+  if (farScale <= 0 || farRoadW < (isLowTier ? 1.8 : 0.8)) return;
 
   const nearScale = nearRoad.scale;
   const nearRoadX = nearRoad.roadCenterX;
@@ -783,10 +1156,9 @@ export function render3DBuilding(ctx, sprite, farSeg, distRatio = 0) {
     fillQuad(ctx, nOutX, nTopY, fOutX, fTopY, fOutX, fBotY, nOutX, nBotY, spec.side);
   }
 
-  // 2. Внутренняя боковая 3D-стена, обращённая к проспекту (с 1/z перспективной сеткой окон и неоновыми поясами)
+  // 2. Внутренняя боковая 3D-стена, обращённая к проспекту (с пакетной отрисовкой окон и простенков)
   if (showInnerWall) {
-    // Лёгкая контактная тень у основания стены на тротуаре
-    if (nearRoadW >= 10) {
+    if (!isLowTier && nearRoadW >= 10) {
       const shInN = nearRoadX + sideSign * nearRoadW * (innerNorm - 0.14);
       const shInF = farRoadX + sideSign * farRoadW * (innerNorm - 0.14);
       fillQuad(ctx, nInX, nBotY, fInX, fBotY, shInF, fBotY + 1.5, shInN, nBotY + 2.5, 'rgba(5, 2, 14, 0.42)');
@@ -795,21 +1167,21 @@ export function render3DBuilding(ctx, sprite, farSeg, distRatio = 0) {
     fillQuad(ctx, nInX, nTopY, fInX, fTopY, fInX, fBotY, nInX, nBotY, spec.side);
 
     const sideSpanPx = Math.abs(nInX - fInX);
-    if (sideSpanPx >= 4) {
+    const detailMinSpan = profile.buildingDetailMinSpanPx || 4;
+    if (sideSpanPx >= Math.min(4, detailMinSpan)) {
       // Неоновый карниз крыши
       const nCornY = nTopY + nH * 0.032;
       const fCornY = fTopY + fH * 0.032;
       fillQuad(ctx, nInX, nTopY, fInX, fTopY, fInX, fCornY, nInX, nCornY, spec.accent);
 
-      // Тёмный цоколь первого этажа и светящаяся витринная полоса
+      // Тёмный цоколь первого этажа
       const nPlinthY = nBotY - nH * 0.13;
       const fPlinthY = fBotY - fH * 0.13;
       fillQuad(ctx, nInX, nPlinthY, fInX, fPlinthY, fInX, fBotY, nInX, nBotY, '#060212');
 
-      // Плавное проявление окон и витрин боковой стены без порогового скачка этажности
-      const sideDetailAlpha = MathUtil.clamp((sideSpanPx - 4) / 14, 0, 1);
+      // Плавное проявление окон и витрин боковой стены
+      const sideDetailAlpha = MathUtil.clamp((sideSpanPx - detailMinSpan) / 14, 0, 1);
       if (sideDetailAlpha > 0.02) {
-        // Неоновая горизонтальная лента над первым этажом
         const nBandTop = nBotY - nH * 0.19;
         const nBandBot = nBotY - nH * 0.155;
         const fBandTop = fBotY - fH * 0.19;
@@ -817,43 +1189,70 @@ export function render3DBuilding(ctx, sprite, farSeg, distRatio = 0) {
         ctx.globalAlpha = prevAlpha * horizonFade * sideDetailAlpha;
         fillQuad(ctx, nInX, nBandTop, fInX, fBandTop, fInX, fBandBot, nInX, nBandBot, spec.accent);
 
-        // Витринное свечение первого этажа
-        const nShopTop = nBotY - nH * 0.095;
-        const nShopBot = nBotY - nH * 0.025;
-        const fShopTop = fBotY - fH * 0.095;
-        const fShopBot = fBotY - fH * 0.025;
-        fillQuad(ctx, nInX, nShopTop, fInX, fShopTop, fInX, fShopBot, nInX, nShopBot, 'rgba(0, 240, 255, 0.24)');
+        if (!isLowTier) {
+          const nShopTop = nBotY - nH * 0.095;
+          const nShopBot = nBotY - nH * 0.025;
+          const fShopTop = fBotY - fH * 0.095;
+          const fShopBot = fBotY - fH * 0.025;
+          fillQuad(ctx, nInX, nShopTop, fInX, fShopTop, fInX, fShopBot, nInX, nShopBot, 'rgba(0, 240, 255, 0.24)');
+        }
 
-        // Фиксированное количество этажей окон (spec.rows) — 1:1 синхронизировано с фронтальным фасадом
+        // Этажи окон боковой стены: пакетно по цвету (2 draw call вместо 4..6)
         const rowCount = spec.rows;
         const vStart = 0.11;
         const vEnd = 0.76;
         const vStep = (vEnd - vStart) / rowCount;
         const vWinH = vStep * 0.50;
 
+        ctx.globalAlpha = prevAlpha * horizonFade * sideDetailAlpha * 0.52;
+        ctx.fillStyle = spec.winA;
+        ctx.beginPath();
+        let hasWinA = false;
         for (let r = 0; r < rowCount; r++) {
+          if (((r + variantIdx) % 3) === 0) continue;
           const v0 = vStart + r * vStep;
           const v1 = v0 + vWinH;
-          const winColor = ((r + variantIdx) % 3 === 0) ? spec.winB : spec.winA;
-          ctx.globalAlpha = prevAlpha * horizonFade * sideDetailAlpha * (r % 2 === 0 ? 0.58 : 0.44);
-          fillQuad(
+          traceQuad(
             ctx,
             nInX, nTopY + nH * v0,
             fInX, fTopY + fH * v0,
             fInX, fTopY + fH * v1,
-            nInX, nTopY + nH * v1,
-            winColor
+            nInX, nTopY + nH * v1
           );
+          hasWinA = true;
         }
+        if (hasWinA) ctx.fill();
+
+        ctx.fillStyle = spec.winB;
+        ctx.beginPath();
+        let hasWinB = false;
+        for (let r = 0; r < rowCount; r++) {
+          if (((r + variantIdx) % 3) !== 0) continue;
+          const v0 = vStart + r * vStep;
+          const v1 = v0 + vWinH;
+          traceQuad(
+            ctx,
+            nInX, nTopY + nH * v0,
+            fInX, fTopY + fH * v0,
+            fInX, fTopY + fH * v1,
+            nInX, nTopY + nH * v1
+          );
+          hasWinB = true;
+        }
+        if (hasWinB) ctx.fill();
+
         ctx.globalAlpha = prevAlpha * horizonFade;
 
-        // Перспективно-точные (1/z) вертикальные простенки, фиксирующие окна на стене при пролёте мимо
-        const bayCount = Math.max(3, Math.min(6, depthSegs));
+        // Перспективно-точные (1/z) вертикальные простенки в одном пакетном draw call
+        const bayCount = Math.max(3, Math.min(isLowTier ? 4 : 6, depthSegs));
         const visSpan = Math.max(0.01, 1 - nearFrac);
         const pillarHalfT = 0.036;
         const winTopFrac = 0.07;
         const winBotFrac = 0.80;
 
+        ctx.fillStyle = spec.side;
+        ctx.beginPath();
+        let hasPillars = false;
         for (let b = 0; b <= bayCount; b++) {
           const tCenter = b / bayCount;
           const t0 = Math.max(nearFrac, tCenter - pillarHalfT);
@@ -872,15 +1271,16 @@ export function render3DBuilding(ctx, sprite, farSeg, distRatio = 0) {
           const top1 = MathUtil.lerp(nTopY, fTopY, p1);
           const bot1 = MathUtil.lerp(nBotY, fBotY, p1);
 
-          fillQuad(
+          traceQuad(
             ctx,
             x0, MathUtil.lerp(top0, bot0, winTopFrac),
             x1, MathUtil.lerp(top1, bot1, winTopFrac),
             x1, MathUtil.lerp(top1, bot1, winBotFrac),
-            x0, MathUtil.lerp(top0, bot0, winBotFrac),
-            spec.side
+            x0, MathUtil.lerp(top0, bot0, winBotFrac)
           );
+          hasPillars = true;
         }
+        if (hasPillars) ctx.fill();
       }
     }
   }
@@ -901,7 +1301,7 @@ export function render3DBuilding(ctx, sprite, farSeg, distRatio = 0) {
     }
 
     // Яркое неоновое вертикальное ребро на углу со стороны проспекта
-    if (frontW >= 8) {
+    if (frontW >= (isLowTier ? 16 : 8)) {
       ctx.strokeStyle = spec.accent;
       ctx.lineWidth = MathUtil.clamp(frontW * 0.018, 1.0, 3.2);
       ctx.beginPath();
@@ -911,7 +1311,7 @@ export function render3DBuilding(ctx, sprite, farSeg, distRatio = 0) {
     }
 
     // Антенна-шпиль и авиационный маячок на крыше
-    if (spec.spire > 0 && frontW >= 8) {
+    if (spec.spire > 0 && frontW >= (isLowTier ? 16 : 8)) {
       const spireH = nearRoadW * SPRITE_SCALE_RATIO * spec.spire;
       const sx = frontX + frontW * 0.5;
       const spireW = Math.max(1.5, frontW * 0.04);
@@ -930,7 +1330,8 @@ export function render3DBuilding(ctx, sprite, farSeg, distRatio = 0) {
 }
 
 /**
- * Отрисовка придорожных объектов (пальмы, фонари, щиты, фоновые высотки 2-го слоя, арки) с отсечением за холмами и LOD
+ * Отрисовка придорожных объектов (пальмы, фонари, щиты, фоновые высотки 2-го слоя, арки)
+ * с предзапечёнными спрайтами и обрезкой по рельефу без ctx.clip().
  */
 export function renderSprite(ctx, sprite, scale, destX, destY, clipY, distRatio = 0, drawShadow = true) {
   if (scale <= 0 || sprite.type === 'city_building_3d') return;
@@ -943,6 +1344,8 @@ export function renderSprite(ctx, sprite, scale, destX, destY, clipY, distRatio 
   if (horizonFade <= 0.01) return;
 
   const LOGICAL_WIDTH = state.logicalWidth;
+  const profile = getActiveRenderProfile();
+  const isLowTier = profile.tier === 'low';
   const roadHalfPx = scale * ROAD_WIDTH * PROJ_HALF_WIDTH;
   const unit = roadHalfPx * SPRITE_SCALE_RATIO;
   const horizontalBound = isFullArch
@@ -950,296 +1353,137 @@ export function renderSprite(ctx, sprite, scale, destX, destY, clipY, distRatio 
     : (isCityBg ? unit * 2.10 : unit * 1.25);
 
   if (
-    roadHalfPx < 1.2 ||
+    roadHalfPx < (isLowTier && !isFullArch ? 2.0 : 1.2) ||
     destX + horizontalBound < -48 ||
     destX - horizontalBound > LOGICAL_WIDTH + 48
   ) {
     return;
   }
 
-  let approxTopY = isFullArch ? (destY - roadHalfPx * 0.78) : (destY - unit * 1.18);
-  if (isCityBg) {
-    const spec = CITY_BUILDING_SPECS[(sprite.variant || 0) % CITY_BUILDING_SPECS.length];
-    approxTopY = destY - unit * (spec.hMult * 1.55 + spec.spire * 1.35 + 0.18);
-  }
-  const approxBotY = drawShadow ? (destY + (isFullArch ? roadHalfPx * 0.22 : unit * 0.36)) : destY;
-
-  if (approxTopY > LOGICAL_HEIGHT + 48) return;
-
   const hasClip = clipY !== null && clipY !== undefined;
-  if (hasClip && approxTopY >= clipY - 0.3) return;
 
-  const needsClip = hasClip && approxBotY > clipY + 0.5;
-  if (needsClip) beginHorizonClip(ctx, clipY);
+  // Арки чекпоинтов и старта остаются процедурными (в кадре не более 1–2 одновременно)
+  if (isFullArch) {
+    const approxTopY = destY - roadHalfPx * 0.78;
+    const approxBotY = drawShadow ? (destY + roadHalfPx * 0.22) : destY;
+    if (approxTopY > LOGICAL_HEIGHT + 48) return;
+    if (hasClip && approxTopY >= clipY - 0.3) return;
+
+    const needsClip = hasClip && approxBotY > clipY + 0.5;
+    if (needsClip) beginHorizonClip(ctx, clipY);
+
+    const prevAlpha = ctx.globalAlpha;
+    if (horizonFade < 0.999) ctx.globalAlpha = prevAlpha * horizonFade;
+
+    renderOverheadArchPillars(ctx, destX, destY, roadHalfPx, sprite.type === 'start_arch', drawShadow, isLowTier);
+
+    ctx.globalAlpha = prevAlpha;
+    if (needsClip) ctx.restore();
+    return;
+  }
+
+  // Второй слой городской застройки: 1 предзапечённый drawImage с аппаратной обрезкой без ctx.clip()
+  if (isCityBg) {
+    ensureBuildingFacadeCaches();
+    const variantIdx = (sprite.variant || 0) % CITY_BUILDING_SPECS.length;
+    const bgEntry = cityBgBuildingSprites && cityBgBuildingSprites[variantIdx];
+    if (!bgEntry) return;
+
+    const drawW = unit * bgEntry.wUnits;
+    const drawH = unit * bgEntry.hUnits;
+    const drawX = destX - drawW * 0.5;
+    const drawY = destY - drawH;
+    if (drawY > LOGICAL_HEIGHT + 48) return;
+    if (hasClip && drawY >= clipY - 0.3) return;
+
+    const prevAlpha = ctx.globalAlpha;
+    if (horizonFade < 0.999) ctx.globalAlpha = prevAlpha * horizonFade;
+    drawCroppedSprite(ctx, bgEntry.canvas, drawX, drawY, drawW, drawH, clipY, hasClip);
+    ctx.globalAlpha = prevAlpha;
+    return;
+  }
+
+  // Статические придорожные пропы из предзапечённого 2-уровневого мип-атласа
+  const atlas = ensurePropSpriteAtlas();
+  if (!atlas) return;
+
+  const sideIdx = sprite.offset < 0 ? 0 : 1;
+  const useLowMip = unit < 52;
+  let entry = null;
+
+  if (sprite.type === 'palm') {
+    entry = useLowMip ? atlas.palmLo[sideIdx] : atlas.palmHi[sideIdx];
+  } else if (sprite.type === 'lamp') {
+    entry = useLowMip ? atlas.lampLo[sideIdx] : atlas.lampHi[sideIdx];
+  } else if (sprite.type === 'billboard') {
+    entry = useLowMip ? atlas.billboardLo[sideIdx] : atlas.billboardHi[sideIdx];
+  } else if (sprite.type === 'chevron_right') {
+    entry = atlas.chevronRight[sideIdx];
+  } else if (sprite.type === 'chevron_left') {
+    entry = atlas.chevronLeft[sideIdx];
+  }
+
+  if (!entry) return;
+
+  const drawW = unit * entry.wUnits;
+  const drawH = unit * entry.hUnits;
+  const drawX = destX - unit * entry.anchorXUnits;
+  const drawY = destY - unit * entry.anchorYUnits;
+
+  if (drawY > LOGICAL_HEIGHT + 48) return;
+  if (hasClip && drawY >= clipY - 0.3) return;
+
+  // Наземная тень рисуется только если основание объекта видно над холмом и не отключено на Low
+  if (drawShadow && !isLowTier && unit >= 10 && (!hasClip || destY < clipY - 0.2)) {
+    renderSpriteGroundShadow(ctx, sprite, scale, destX, destY, clipY);
+  }
 
   const prevAlpha = ctx.globalAlpha;
   if (horizonFade < 0.999) {
     ctx.globalAlpha = prevAlpha * horizonFade;
   }
 
-  const sunX = getSunX();
-  const shadowDirX = (destX - sunX) * 0.0005;
+  drawCroppedSprite(ctx, entry.canvas, drawX, drawY, drawW, drawH, clipY, hasClip);
 
-  if (isFullArch) {
-    renderOverheadArchPillars(ctx, destX, destY, roadHalfPx, sprite.type === 'start_arch', drawShadow);
-  } else if (isCityBg) {
-    // Второй слой городской застройки: высокие спрайтовые небоскрёбы позади 3D-кварталов
-    ensureBuildingFacadeCaches();
-    const variantIdx = (sprite.variant || 0) % CITY_BUILDING_SPECS.length;
-    const spec = CITY_BUILDING_SPECS[variantIdx];
-    const bw = unit * spec.wMult * 1.45;
-    const bh = unit * spec.hMult * 1.55;
-    const bx = destX - bw * 0.5;
-    const by = destY - bh;
-
-    const facadeTex = cityBuildingFacades && cityBuildingFacades[variantIdx];
-    if (facadeTex && bw >= 6) {
-      ctx.drawImage(facadeTex, bx, by, bw, bh);
-    } else {
-      ctx.fillStyle = spec.body;
-      ctx.fillRect(bx, by, bw, bh);
-      ctx.fillStyle = spec.accent;
-      ctx.fillRect(bx, by, bw, Math.max(1, bh * 0.025));
-    }
-
-    // Мягкая ночная атмосферная дымка отделяет 2-й спрайтовый план от ближайших 3D-зданий
-    ctx.fillStyle = 'rgba(14, 5, 36, 0.36)';
-    ctx.fillRect(bx, by, bw, bh);
-
-    // Высокий шпиль с маячком, выступающий над силуэтом кварталов 1-го слоя
-    if (spec.spire > 0 && bw >= 8) {
-      const spireH = unit * spec.spire * 1.35;
-      const sx = destX;
-      const spireW = Math.max(1.4, bw * 0.032);
-      ctx.fillStyle = '#201042';
-      ctx.fillRect(sx - spireW * 0.5, by - spireH, spireW, spireH);
-      const beaconR = MathUtil.clamp(bw * 0.028, 1.2, 5.0);
-      ctx.fillStyle = '#ff2a85';
-      ctx.beginPath();
-      ctx.arc(sx, by - spireH, beaconR, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  } else if (sprite.type === 'palm') {
-    const trunkW = MathUtil.clamp(unit * 0.055, 1.8, 42);
-    const trunkH = unit * 0.85;
-    const topX = destX + (sprite.offset < 0 ? -unit * 0.06 : unit * 0.06);
-    const topY = destY - trunkH;
-    const sunSide = sunX >= destX ? 1 : -1;
-
-    if (drawShadow && unit >= 10) {
-      const shadowLen = unit * 0.34;
-      ctx.strokeStyle = 'rgba(6, 2, 16, 0.42)';
-      ctx.lineWidth = MathUtil.clamp(trunkW * 1.2, 2, 48);
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(destX, destY);
-      ctx.lineTo(destX + shadowDirX * shadowLen * 12, destY + shadowLen);
-      ctx.stroke();
-    }
-
-    // Ночной фиолетово-древесный ствол с мягким закатным кантом со стороны солнца
-    ctx.strokeStyle = '#3b1c3e';
-    ctx.lineWidth = trunkW;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(destX, destY);
-    if (unit >= 12) {
-      ctx.quadraticCurveTo(destX, destY - trunkH * 0.55, topX, topY);
-    } else {
-      ctx.lineTo(topX, topY);
-    }
-    ctx.stroke();
-
-    if (unit >= 12) {
-      const rimShift = sunSide * trunkW * 0.30;
-      ctx.strokeStyle = 'rgba(182, 66, 134, 0.52)';
-      ctx.lineWidth = Math.max(1.0, trunkW * 0.24);
-      ctx.beginPath();
-      ctx.moveTo(destX + rimShift, destY);
-      ctx.quadraticCurveTo(destX + rimShift, destY - trunkH * 0.55, topX + rimShift * 0.85, topY);
-      ctx.stroke();
-    }
-
-    const leafLen = unit * 0.36;
-    const frondWidth = Math.max(1.4, trunkW * 0.65);
-
-    if (unit >= 14) {
-      // Глубокий теневой подслой кроны для объёма
-      ctx.strokeStyle = '#0c2348';
-      ctx.lineWidth = Math.max(1.4, trunkW * 0.62);
-      ctx.beginPath();
-      for (let i = 0; i < PALM_FRONDS.length; i++) {
-        const f = PALM_FRONDS[i];
-        const lx = topX + f.shCos * leafLen * 0.92;
-        const ly = topY + f.shSin * leafLen * 0.62 + leafLen * 0.24;
-        ctx.moveTo(topX, topY + trunkW * 0.35);
-        ctx.quadraticCurveTo((topX + lx) * 0.5, topY - leafLen * 0.08, lx, ly);
-      }
-      ctx.stroke();
-
-      // Сочная ночная изумрудно-бирюзовая крона в гармонии с неоновыми фонарями
-      ctx.lineWidth = frondWidth;
-      for (let i = 0; i < PALM_FRONDS.length; i++) {
-        const f = PALM_FRONDS[i];
-        const lx = topX + f.cos * leafLen;
-        const ly = topY + f.sin * leafLen * 0.65 + leafLen * 0.18;
-        ctx.strokeStyle = f.color;
-        ctx.beginPath();
-        ctx.moveTo(topX, topY);
-        ctx.quadraticCurveTo((topX + lx) * 0.5, topY - leafLen * 0.18, lx, ly);
-        ctx.stroke();
-      }
-    } else {
-      // Дальний LOD кроны: единый пакетный бирюзово-изумрудный силуэт
-      ctx.strokeStyle = '#00d1bd';
-      ctx.lineWidth = frondWidth;
-      ctx.beginPath();
-      for (let i = 0; i < PALM_FRONDS.length; i++) {
-        const f = PALM_FRONDS[i];
-        ctx.moveTo(topX, topY);
-        ctx.lineTo(topX + f.cos * leafLen, topY + f.sin * leafLen * 0.65 + leafLen * 0.18);
-      }
-      ctx.stroke();
-    }
-    ctx.lineCap = 'butt';
-  } else if (sprite.type === 'lamp') {
-    const poleW = MathUtil.clamp(unit * 0.028, 1.8, 24);
+  // Динамическое свечение плафона уличного фонаря (ореол и анаморфная игла)
+  if (sprite.type === 'lamp') {
     const poleH = unit * 0.78;
-    const armDir = sprite.offset < 0 ? 1 : -1;
-    const armLen = unit * 0.18 * armDir;
-
-    if (drawShadow && unit >= 11) {
-      const shadowLen = unit * 0.28;
-      ctx.strokeStyle = 'rgba(6, 2, 16, 0.40)';
-      ctx.lineWidth = MathUtil.clamp(poleW * 1.1, 1.5, 26);
-      ctx.beginPath();
-      ctx.moveTo(destX, destY);
-      ctx.lineTo(destX + shadowDirX * shadowLen * 10, destY + shadowLen);
-      ctx.stroke();
-    }
-
-    ctx.strokeStyle = '#8d99ae';
-    ctx.lineWidth = poleW;
-    ctx.beginPath();
-    ctx.moveTo(destX, destY);
-    ctx.lineTo(destX, destY - poleH);
-    ctx.lineTo(destX + armLen, destY - poleH);
-    ctx.stroke();
-
-    const lampX = destX + armLen;
+    const armDir = sideIdx === 0 ? 1 : -1;
+    const lampX = destX + unit * 0.18 * armDir;
     const lampY = destY - poleH;
     const rawLampR = unit * 0.032;
-    const lampR = MathUtil.clamp(rawLampR, 1.4, 24);
-    ctx.fillStyle = '#00f0ff';
-    ctx.beginPath();
-    ctx.arc(lampX, lampY, lampR, 0, Math.PI * 2);
-    ctx.fill();
 
-    const lampHaloFade = MathUtil.clamp((rawLampR - 0.45) / 2.6, 0, 1) * horizonFade;
-    if (lampHaloFade > 0.01) {
-      const haloBaseR = MathUtil.clamp(rawLampR, 1.1, 24);
-      drawLightHalo(
-        ctx,
-        lampX,
-        lampY,
-        haloBaseR * 2.6,
-        'rgba(0, 240, 255, 0.22)',
-        haloBaseR * 4.4,
-        HALO_STOPS.streetLamp,
-        lampHaloFade
-      );
+    if (!hasClip || lampY < clipY) {
+      const lampHaloFade = MathUtil.clamp((rawLampR - (isLowTier ? 1.1 : 0.45)) / 2.6, 0, 1) * horizonFade;
+      if (lampHaloFade > 0.01) {
+        const haloBaseR = MathUtil.clamp(rawLampR, 1.1, 24);
+        drawLightHalo(
+          ctx,
+          lampX,
+          lampY,
+          haloBaseR * 2.6,
+          'rgba(0, 240, 255, 0.22)',
+          haloBaseR * 4.4,
+          HALO_STOPS.streetLamp,
+          lampHaloFade
+        );
+      }
+
+      if (profile.enableAnamorphic && distRatio < 0.22 && rawLampR >= 2.4) {
+        const lampR = MathUtil.clamp(rawLampR, 1.4, 24);
+        const flareAlpha = MathUtil.clamp((1 - distRatio / 0.22) * 0.36, 0, 0.36) * horizonFade;
+        drawAnamorphicFlareImmediate(
+          ctx,
+          ANAMORPHIC_TYPE.CYAN,
+          lampX,
+          lampY,
+          MathUtil.clamp(lampR * 8.5, 20, 96),
+          MathUtil.clamp(lampR * 1.05, 2.0, 8.5),
+          flareAlpha
+        );
+      }
     }
-
-    // Деликатная анаморфная игла у ближайших фонарей рисуется строго на глубине фонаря (перекрывается ближними объектами)
-    if (distRatio < 0.22 && rawLampR >= 2.4 && (!hasClip || lampY < clipY)) {
-      const flareAlpha = MathUtil.clamp((1 - distRatio / 0.22) * 0.36, 0, 0.36) * horizonFade;
-      drawAnamorphicFlareImmediate(
-        ctx,
-        ANAMORPHIC_TYPE.CYAN,
-        lampX,
-        lampY,
-        MathUtil.clamp(lampR * 8.5, 20, 96),
-        MathUtil.clamp(lampR * 1.05, 2.0, 8.5),
-        flareAlpha
-      );
-    }
-  } else if (sprite.type === 'billboard') {
-    const boardW = unit * 0.56;
-    const boardH = unit * 0.30;
-    const legH = unit * 0.34;
-    const bx = destX - boardW * 0.5;
-    const by = destY - legH - boardH;
-    const depthW = Math.max(0.8, boardW * 0.08);
-    const sideSign = sprite.offset < 0 ? -1 : 1;
-
-    if (drawShadow && unit >= 10) {
-      fillQuad(ctx, bx, destY, bx + boardW, destY, bx + boardW + shadowDirX * unit * 3, destY + unit * 0.22, bx + shadowDirX * unit * 3, destY + unit * 0.22, 'rgba(6, 2, 16, 0.42)');
-    }
-
-    ctx.fillStyle = '#4a4e69';
-    const legW = Math.max(1.2, boardW * 0.08);
-    ctx.fillRect(bx + boardW * 0.2, destY - legH, legW, legH);
-    ctx.fillRect(bx + boardW * 0.72, destY - legH, legW, legH);
-
-    const outerEdgeX = sideSign < 0 ? bx : (bx + boardW);
-    fillQuad(ctx, outerEdgeX, by, outerEdgeX + sideSign * depthW, by + depthW * 0.35, outerEdgeX + sideSign * depthW, by + boardH + depthW * 0.35, outerEdgeX, by + boardH, '#090117');
-    fillQuad(ctx, bx, by, bx + boardW, by, bx + boardW + (sideSign > 0 ? depthW : 0), by - depthW * 0.22, bx + (sideSign < 0 ? -depthW : 0), by - depthW * 0.22, '#2b0959');
-
-    ctx.fillStyle = '#14042e';
-    ctx.fillRect(bx, by, boardW, boardH);
-    ctx.strokeStyle = '#ff2a85';
-    ctx.lineWidth = MathUtil.clamp(unit * 0.015, 0.75, 10);
-    ctx.strokeRect(bx, by, boardW, boardH);
-
-    if (boardH >= 2.6 && boardH < 900) {
-      const textAlpha = MathUtil.clamp((boardH - 2.6) / 2.2, 0, 1);
-      drawWorldSignText(
-        ctx,
-        'billboard_turbo90',
-        'TURBO 90',
-        '#ffbe0b',
-        destX,
-        by + boardH * 0.50,
-        boardH * 0.36,
-        boardW * 0.84,
-        textAlpha
-      );
-    }
-  } else if (sprite.type === 'chevron_left' || sprite.type === 'chevron_right') {
-    const signW = unit * 0.22;
-    const signH = unit * 0.18;
-    const legH = unit * 0.22;
-    const sx = destX - signW * 0.5;
-    const sy = destY - legH - signH;
-    const depthW = Math.max(1.5, signW * 0.10);
-    const sideSign = sprite.offset < 0 ? -1 : 1;
-
-    if (drawShadow && unit >= 10) {
-      fillQuad(ctx, sx, destY, sx + signW, destY, sx + signW, destY + unit * 0.14, sx, destY + unit * 0.14, 'rgba(6, 2, 16, 0.38)');
-    }
-
-    ctx.fillStyle = '#6c757d';
-    ctx.fillRect(destX - Math.max(1.5, signW * 0.08), destY - legH, Math.max(3, signW * 0.16), legH);
-
-    const outerEdgeX = sideSign < 0 ? sx : (sx + signW);
-    fillQuad(ctx, outerEdgeX, sy, outerEdgeX + sideSign * depthW, sy + depthW * 0.35, outerEdgeX + sideSign * depthW, sy + signH + depthW * 0.35, outerEdgeX, sy + signH, '#090117');
-
-    ctx.fillStyle = '#140326';
-    ctx.fillRect(sx, sy, signW, signH);
-    ctx.strokeStyle = '#ffbe0b';
-    ctx.lineWidth = MathUtil.clamp(unit * 0.012, 1.2, 8);
-    ctx.strokeRect(sx, sy, signW, signH);
-
-    const dir = sprite.type === 'chevron_right' ? 1 : -1;
-    ctx.strokeStyle = '#ff2a85';
-    ctx.lineWidth = MathUtil.clamp(signH * 0.16, 2, 18);
-    ctx.beginPath();
-    ctx.moveTo(destX - dir * signW * 0.18, sy + signH * 0.24);
-    ctx.lineTo(destX + dir * signW * 0.18, sy + signH * 0.50);
-    ctx.lineTo(destX - dir * signW * 0.18, sy + signH * 0.76);
-    ctx.stroke();
   }
 
   ctx.globalAlpha = prevAlpha;
-  if (needsClip) ctx.restore();
 }

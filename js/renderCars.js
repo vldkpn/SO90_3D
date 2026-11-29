@@ -15,7 +15,7 @@ import {
   MAX_HARDCORE_COLLISIONS
 } from './config.js';
 import { MathUtil, getShortestTrackDz } from './utils.js';
-import { state, isWetRoadActive } from './state.js';
+import { state, isWetRoadActive, getActiveRenderProfile } from './state.js';
 import {
   MIN_CAR_CAM_Z,
   WET_STREAK_TYPE,
@@ -171,7 +171,8 @@ function fillFallbackRoadSample(targetCamZ, out) {
 }
 
 /**
- * Полная перспективная 3D-отрисовка автомобиля без вложенных замыканий, с ранним отсечением за холмами и LOD
+ * Полная перспективная 3D-отрисовка автомобиля с адаптивными порогами LOD из renderProfile,
+ * ранним отсечением за холмами и сокращением невидимой геометрии дальних машин.
  */
 export function render3DCar(ctx, opts) {
   const LOGICAL_WIDTH = state.logicalWidth;
@@ -180,6 +181,9 @@ export function render3DCar(ctx, opts) {
   const halfLen = lenZ * 0.5;
   if (opts.camZ + halfLen <= MIN_CAR_CAM_Z) return;
 
+  const profile = getActiveRenderProfile();
+  const isLowTier = profile.tier === 'low';
+  const isUltra = profile.tier === 'ultra';
   const isActivePlayer = opts.isPlayer && !opts.isParkedDetach;
   const distRatio = opts.distRatio || 0;
   const horizonFade = (!isActivePlayer && distRatio > 0.86)
@@ -219,15 +223,21 @@ export function render3DCar(ctx, opts) {
   const wFar = baseWFar * yawCos;
   const hFar = baseWFar * 0.58 * opts.h;
 
+  const minVisibleW = (!opts.isPlayer && isLowTier) ? 3.2 : 2.2;
   if (
-    wNear < 2.2 ||
+    wNear < minVisibleW ||
     Math.max(cxNear + wNear, cxFar + wFar) < -48 ||
     Math.min(cxNear - wNear, cxFar - wFar) > LOGICAL_WIDTH + 48
   ) {
     return;
   }
 
-  const labelPadTop = (!opts.isPlayer && opts.isRival && wNear > 26) ? 18 : 0;
+  const silLodW = profile.carSilhouetteLodW || CAR_SILHOUETTE_LOD_W;
+  const midLodW = profile.carMidLodW !== undefined ? profile.carMidLodW : 22;
+  const isSilhouetteLod = !opts.isPlayer && wNear < silLodW;
+  const isMidLod = !opts.isPlayer && midLodW > 0 && wNear < midLodW;
+
+  const labelPadTop = (!opts.isPlayer && opts.isRival && (!isSilhouetteLod || isUltra) && wNear > 26) ? 18 : 0;
   const approxTopY = Math.min(cyNear - hNear * 1.18, cyFar - hFar * 1.18) - labelPadTop;
   const approxBotY = Math.max(cyNear + hNear * 0.38, cyFar + hFar * 0.25);
 
@@ -249,7 +259,7 @@ export function render3DCar(ctx, opts) {
   const C = _carCtx;
   const type = opts.type || 'sport';
   const isVan = type === 'van';
-  const profile = CAR_BODY_PROFILES[type] || CAR_BODY_PROFILES.coupe;
+  const profileBody = CAR_BODY_PROFILES[type] || CAR_BODY_PROFILES.coupe;
 
   C.nearFrac = nearFrac;
   C.visibleSpanFrac = visibleSpanFrac;
@@ -268,25 +278,25 @@ export function render3DCar(ctx, opts) {
   C.bumperTop = opts.dir === -1 ? (C.bodyClearance + 0.12) : (C.bodyClearance + 0.13);
 
   if (opts.dir === -1) {
-    C.tCR = 1 - profile.tCF;
-    C.tRR = 1 - profile.tRF;
-    C.tRF = 1 - profile.tRR;
-    C.tCF = 1 - profile.tCR;
-    C.tAxleNear = 1 - profile.tAxleFar;
-    C.tAxleFar = 1 - profile.tAxleNear;
+    C.tCR = 1 - profileBody.tCF;
+    C.tRR = 1 - profileBody.tRF;
+    C.tRF = 1 - profileBody.tRR;
+    C.tCF = 1 - profileBody.tCR;
+    C.tAxleNear = 1 - profileBody.tAxleFar;
+    C.tAxleFar = 1 - profileBody.tAxleNear;
   } else {
-    C.tCR = profile.tCR;
-    C.tRR = profile.tRR;
-    C.tRF = profile.tRF;
-    C.tCF = profile.tCF;
-    C.tAxleNear = profile.tAxleNear;
-    C.tAxleFar = profile.tAxleFar;
+    C.tCR = profileBody.tCR;
+    C.tRR = profileBody.tRR;
+    C.tRF = profileBody.tRF;
+    C.tCF = profileBody.tCF;
+    C.tAxleNear = profileBody.tAxleNear;
+    C.tAxleFar = profileBody.tAxleFar;
   }
 
-  C.roofHalfFrac = profile.roofHalfFrac;
-  C.innerGlassRoofFrac = profile.roofHalfFrac * 0.80;
-  C.dtWheel = profile.dtWheel;
-  C.wheelRFrac = profile.wheelRFrac;
+  C.roofHalfFrac = profileBody.roofHalfFrac;
+  C.innerGlassRoofFrac = profileBody.roofHalfFrac * 0.80;
+  C.dtWheel = profileBody.dtWheel;
+  C.wheelRFrac = profileBody.wheelRFrac;
   const tireWidthFrac = (opts.isPlayer || opts.isRival)
     ? 0.148
     : (isVan ? 0.128 : (type === 'sport' ? 0.140 : 0.130));
@@ -294,7 +304,9 @@ export function render3DCar(ctx, opts) {
   C.showRearPanel = nearFrac < 0.03;
 
   evalCarSection(C, Math.max(0.0, nearFrac), C.s0);
-  evalCarSection(C, Math.max(C.tAxleNear, nearFrac), C.saNearAxle);
+  if (isActivePlayer) {
+    evalCarSection(C, Math.max(C.tAxleNear, nearFrac), C.saNearAxle);
+  }
   evalCarSection(C, Math.max(C.tCR, nearFrac), C.sCabinRear);
   evalCarSection(C, Math.max(C.tRR, nearFrac), C.sRoofRear);
   evalCarSection(C, Math.max(C.tRF, nearFrac), C.sRoofFront);
@@ -340,8 +352,6 @@ export function render3DCar(ctx, opts) {
   C.deckColor = MathUtil.shadeHex(opts.primary, 1.04);
   C.pillarFrameColor = MathUtil.shadeHex(opts.primary, 0.94);
 
-  const isSilhouetteLod = !opts.isPlayer && wNear < CAR_SILHOUETTE_LOD_W;
-
   // 0. Отражения задних фонарей и огней заднего хода игрока на мокром асфальте (под кузовом)
   if (
     isActivePlayer &&
@@ -370,10 +380,13 @@ export function render3DCar(ctx, opts) {
   // 1. Контактная тень под днищем
   renderCarShadow(ctx, C, isSilhouetteLod);
 
-  // 2. Протекторы всех 4 колёс под днищем (пропускаются на дальнем силуэтном LOD < 8.5 px)
+  // 2. Протекторы колёс под днищем:
+  // на силуэтном LOD пропускаются, на среднем LOD и на Low у чужих авто пропускается скрытая дальняя ось
   if (!isSilhouetteLod) {
-    renderWheelTread(ctx, C, C.hiddenFlankSign, C.tAxleFar);
-    renderWheelTread(ctx, C, C.visibleFlankSign, C.tAxleFar);
+    if (!isMidLod && (!isLowTier || opts.isPlayer)) {
+      renderWheelTread(ctx, C, C.hiddenFlankSign, C.tAxleFar);
+      renderWheelTread(ctx, C, C.visibleFlankSign, C.tAxleFar);
+    }
     renderWheelTread(ctx, C, C.hiddenFlankSign, C.tAxleNear);
     renderWheelTread(ctx, C, C.visibleFlankSign, C.tAxleNear);
   }
@@ -386,14 +399,16 @@ export function render3DCar(ctx, opts) {
   const hoodRearY = sCF.cy - sCF.h * BODY_SHOULDER;
   const hoodFrontY = s1.cy - s1.h * BODY_SHOULDER;
 
-  fillQuad(
-    ctx,
-    sCF.cx - sCF.w * BODY_W_TOP, hoodRearY,
-    sCF.cx + sCF.w * BODY_W_TOP, hoodRearY,
-    s1.cx + s1.w * BODY_W_TOP, hoodFrontY,
-    s1.cx - s1.w * BODY_W_TOP, hoodFrontY,
-    C.deckColor
-  );
+  if (isUltra || !isSilhouetteLod || opts.dir === -1) {
+    fillQuad(
+      ctx,
+      sCF.cx - sCF.w * BODY_W_TOP, hoodRearY,
+      sCF.cx + sCF.w * BODY_W_TOP, hoodRearY,
+      s1.cx + s1.w * BODY_W_TOP, hoodFrontY,
+      s1.cx - s1.w * BODY_W_TOP, hoodFrontY,
+      C.deckColor
+    );
+  }
 
   if (opts.isPlayer && (opts.visualDamageLevel >= 2 || opts.frontDamageLevel >= 1) && C.wNear > 22) {
     const hoodGap = Math.max(1.2, s1.h * (0.022 + Math.min(3, opts.visualDamageLevel) * 0.008));
@@ -419,16 +434,17 @@ export function render3DCar(ctx, opts) {
     }
   }
 
-  // 4. Видимые нижние боковины и перспективные колёсные арки (честная проверка обоих бортов без перескока по оси X)
-  if (leftFlankSpanPx > 0.35) {
+  // 4. Видимые нижние боковины и перспективные колёсные арки
+  const minFlankDrawPx = (isSilhouetteLod && !isUltra) ? 1.2 : 0.35;
+  if (leftFlankSpanPx > minFlankDrawPx) {
     renderLowerFlank(ctx, C, opts, -1, leftFlankSpanPx, isSilhouetteLod);
-    if (!isSilhouetteLod) {
+    if (!isSilhouetteLod && (!isLowTier || opts.isPlayer || leftFlankSpanPx > 2.4)) {
       renderSideWheelsAndArches(ctx, C, opts, -1, leftFlankSpanPx);
     }
   }
-  if (rightFlankSpanPx > 0.35) {
+  if (rightFlankSpanPx > minFlankDrawPx) {
     renderLowerFlank(ctx, C, opts, 1, rightFlankSpanPx, isSilhouetteLod);
-    if (!isSilhouetteLod) {
+    if (!isSilhouetteLod && (!isLowTier || opts.isPlayer || rightFlankSpanPx > 2.4)) {
       renderSideWheelsAndArches(ctx, C, opts, 1, rightFlankSpanPx);
     }
   }
@@ -439,7 +455,7 @@ export function render3DCar(ctx, opts) {
   }
 
   // 5. Рамка лобового стекла / передние стойки и крыша
-  if (nearFrac < C.tCF) {
+  if ((isUltra || !isSilhouetteLod) && nearFrac < C.tCF) {
     fillQuad(
       ctx,
       sRF.cx - sRF.w * C.roofHalfFrac, sRF.cy - sRF.h * ROOF_TOP,
@@ -448,7 +464,7 @@ export function render3DCar(ctx, opts) {
       sCF.cx - sCF.w * BODY_W_TOP, hoodRearY,
       C.pillarFrameColor
     );
-    if (!isSilhouetteLod) {
+    if (!isSilhouetteLod && (!isMidLod || opts.dir === -1)) {
       fillQuad(
         ctx,
         sRF.cx - sRF.w * C.innerGlassRoofFrac, sRF.cy - sRF.h * GLASS_TOP,
@@ -472,14 +488,18 @@ export function render3DCar(ctx, opts) {
   }
 
   // 6. Видимые боковины кабины и боковые стёкла
-  renderCabinFlankAndWindow(ctx, C, opts, C.hiddenFlankSign, isSilhouetteLod);
-  renderCabinFlankAndWindow(ctx, C, opts, C.visibleFlankSign, isSilhouetteLod);
+  if (isUltra || !isSilhouetteLod) {
+    renderCabinFlankAndWindow(ctx, C, opts, C.hiddenFlankSign, isSilhouetteLod);
+    renderCabinFlankAndWindow(ctx, C, opts, C.visibleFlankSign, isSilhouetteLod);
+  } else if (C.visibleFlankSpanPx > 1.2) {
+    renderCabinFlankAndWindow(ctx, C, opts, C.visibleFlankSign, true);
+  }
 
   // 7–8. Ближнее стекло и ближняя палуба
   renderNearGlassAndDeck(ctx, C, opts, isSilhouetteLod);
 
   // 8б. Живой мягкий бегущий свет по кузову автомобиля игрока при пролёте под фонарями и арками
-  if (isActivePlayer) {
+  if (isActivePlayer && profile.enableBodyLightSweep) {
     renderPlayerBodyLightSweep(ctx, C, opts);
   }
 
@@ -493,7 +513,8 @@ export function render3DCar(ctx, opts) {
 }
 
 /**
- * Обёртка отрисовки автомобиля гражданского трафика или ИИ-соперника (0 аллокаций объекта параметров)
+ * Обёртка отрисовки автомобиля гражданского трафика или ИИ-соперника (0 аллокаций объекта параметров).
+ * distRatio масштабируется от активной дальности profile.drawDistance для плавного проявления у горизонта.
  */
 export function renderTrafficCar(ctx, car, precomputedCamZ = null) {
   const carCamZ = precomputedCamZ !== null
@@ -504,6 +525,7 @@ export function renderTrafficCar(ctx, car, precomputedCamZ = null) {
     car.highBeamFlashTimer > 0 &&
     !car.damagedByPlayer &&
     Math.floor(state.animClockMs / 95) % 2 === 0;
+  const activeDrawDist = getActiveRenderProfile().drawDistance || DRAW_DISTANCE;
 
   const o = _trafficCarOpts;
   o.isRival = Boolean(car.isRival);
@@ -517,7 +539,7 @@ export function renderTrafficCar(ctx, car, precomputedCamZ = null) {
   o.worldX = car.x;
   o.centerZ = car.z;
   o.camZ = carCamZ;
-  o.distRatio = carCamZ / (DRAW_DISTANCE * SEGMENT_LENGTH);
+  o.distRatio = carCamZ / (activeDrawDist * SEGMENT_LENGTH);
   o.yaw = car.yaw || 0;
   o.braking = Boolean(car.braking || car.speed < 25);
   o.damagedByPlayer = Boolean(car.damagedByPlayer);
@@ -623,7 +645,7 @@ export function renderPlayerCar(ctx, parkedCamZ = null, onAfterHood = null) {
     ? state.stoppedPlayerZ
     : (state.position + PLAYER_Z + PLAYER_CENTER_OFFSET_Z);
 
-  if (!isParkedDetach) {
+  if (!isParkedDetach && getActiveRenderProfile().enableBodyLightSweep) {
     computePlayerBodyLightSweep(playerCenterZ);
   } else {
     resetPlayerBodyLightSweep();

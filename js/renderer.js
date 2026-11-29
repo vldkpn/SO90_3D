@@ -13,7 +13,7 @@ import {
   MAX_HARDCORE_COLLISIONS
 } from './config.js';
 import { MathUtil, getShortestTrackDz } from './utils.js';
-import { state, findSegment } from './state.js';
+import { state, findSegment, getActiveRenderProfile } from './state.js';
 import { renderHUD } from './hud.js';
 import {
   MIN_SAMPLE_CAM_Z,
@@ -68,6 +68,20 @@ const _segCarsScratch = [];
 const _segDrawKind = new Uint8Array(DRAW_DISTANCE);
 const _segFogAlpha = new Float32Array(DRAW_DISTANCE);
 let _hoodParticlesRendered = false;
+
+// Переиспользуемый дескриптор для слияния дальних субпиксельных сегментов дороги без аллокаций в куче
+const EMPTY_SKID_MARKS = Object.freeze([]);
+const _mergedRoadSeg = {
+  index: 0,
+  p1: null,
+  p2: null,
+  color: null,
+  isStartFinish: false,
+  isCheckpoint: false,
+  skidMarks: EMPTY_SKID_MARKS,
+  clip: LOGICAL_HEIGHT,
+  projectedFrame: -1
+};
 
 /**
  * Выдаёт переиспользуемый слот очереди переднего плана без создания новых объектов
@@ -203,7 +217,9 @@ function renderParticles(ctx, layerMode = 'all') {
   const onlyHood = layerMode === 'hood';
   const skipHood = layerMode === 'foreground';
   const LOGICAL_WIDTH = state.logicalWidth;
+  const profile = getActiveRenderProfile();
   const isSoftLight = state.settings.lightStyle === 'soft';
+  const fastRectParticles = profile.tier === 'low';
 
   ctx.save();
   if (isSoftLight) {
@@ -235,6 +251,7 @@ function renderParticles(ctx, layerMode = 'all') {
       ctx.drawImage(getSoftParticleSprite(c), p.x - r, p.y - r, r * 2, r * 2);
     }
   } else {
+    let lastColor = '';
     for (let i = 0; i < particles.length; i++) {
       const p = particles[i];
       const isHood = Boolean(p.isHood);
@@ -249,9 +266,12 @@ function renderParticles(ctx, layerMode = 'all') {
       }
 
       ctx.globalAlpha = alpha;
-      ctx.fillStyle = p.color;
-      if (r <= 2.2) {
-        // Мелкие искры в жёстком режиме рисуются быстрым квадратом без тесселяции окружности
+      if (p.color !== lastColor) {
+        ctx.fillStyle = p.color;
+        lastColor = p.color;
+      }
+      if (fastRectParticles || r <= 2.4) {
+        // На профиле Low и для мелких искр избегаем тесселяции окружности arc()
         ctx.fillRect(p.x - r, p.y - r, r * 2, r * 2);
       } else {
         ctx.beginPath();
@@ -279,13 +299,21 @@ export function renderFrame(ctx) {
   resetSynthwaveFxBatches();
 
   const LOGICAL_WIDTH = state.logicalWidth;
+  const profile = getActiveRenderProfile();
   const segments = state.segments;
   const trackLength = state.trackLength;
 
-  // Плавный непрерывный зум крена камеры вместо порогового скачка ctx.scale(1.03, 1.03) на скорости ~100 км/ч.
-  // На прямых участках (absRoll <= 1e-5) матрица контекста остаётся единичной для аппаратного ускорения fillRect/clip.
+  // Синхронизируем единый масштабный трансформ логического пространства (logicalWidth × 540) с фактическим буфером канваса.
+  // При renderScale < 1.0 буфер физически меньше в ~1.5..2.4× по пикселям, но вся геометрия остаётся в логических координатах.
+  const canvasEl = ctx.canvas;
+  const scaleX = canvasEl && LOGICAL_WIDTH > 0 ? canvasEl.width / LOGICAL_WIDTH : 1;
+  const scaleY = canvasEl && LOGICAL_HEIGHT > 0 ? canvasEl.height / LOGICAL_HEIGHT : 1;
+  ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+
+  // На профилях Low/Medium отключаем вращение всей матрицы контекста (ctx.rotate), чтобы Skia/GPU
+  // использовали аппаратный быстрый путь fillRect/drawImage без повёрнутой полигональной растеризации.
   const absRoll = Math.abs(state.cameraRoll);
-  const hasRollTransform = absRoll > 1e-5;
+  const hasRollTransform = profile.enableCameraRoll && absRoll > 0.0012;
   if (hasRollTransform) {
     const rollZoom = 1 + absRoll * 0.55;
     ctx.save();
@@ -298,10 +326,17 @@ export function renderFrame(ctx) {
   if (!segments.length) {
     renderBackground(ctx);
     if (hasRollTransform) ctx.restore();
+    if (scaleX !== 1 || scaleY !== 1) ctx.setTransform(1, 0, 0, 1, 0, 0);
     return;
   }
 
+  const totalSegs = segments.length;
+  const drawDist = Math.min(DRAW_DISTANCE, Math.max(60, profile.drawDistance || DRAW_DISTANCE));
+  const invDrawDist = 1 / drawDist;
+  const isLowTier = profile.tier === 'low';
+
   const baseSegment = findSegment(state.position);
+  const baseIdx = baseSegment.index;
   const basePercent = MathUtil.percentRemaining(state.position, SEGMENT_LENGTH);
   const playerFocusZ = state.position + PLAYER_Z + PLAYER_CENTER_OFFSET_Z;
   const playerSegment = findSegment(playerFocusZ);
@@ -326,14 +361,13 @@ export function renderFrame(ctx) {
   let dx = -(baseSegment.curve * basePercent);
 
   const isCircuit = state.gameMode === 'circuit';
-  const invDrawDist = 1 / DRAW_DISTANCE;
   let farthestProjectedSeg = null;
 
   // 1а. Прямой проход (от камеры к горизонту): проекция вершин, расчёт линии отсечения холмов (seg.clip) и видимости
-  for (let n = 0; n < DRAW_DISTANCE; n++) {
-    const segIndex = (baseSegment.index + n) % segments.length;
+  for (let n = 0; n < drawDist; n++) {
+    const segIndex = (baseIdx + n) % totalSegs;
     const seg = segments[segIndex];
-    const looped = seg.index < baseSegment.index;
+    const looped = seg.index < baseIdx;
     const camZ = state.position - (looped ? trackLength : 0);
     const stepX = dx + 0.5 * seg.curve;
 
@@ -379,19 +413,30 @@ export function renderFrame(ctx) {
     }
 
     if (seg.p2.screen.y >= seg.p1.screen.y) {
-      // Обратный склон холма за перегибом на шоссе: рисуем без отсечения по maxY,
-      // так как в обратном проходе художника ближний холм сам перекроет скрытую часть суши, а берег слева останется целым
-      if (!isCircuit && seg.p2.camera.z > state.activeCameraDepth && seg.p1.screen.y < LOGICAL_HEIGHT + 24) {
+      // Обратный склон холма за перегибом на шоссе: рисуем только если левая береговая кромка реально попадает в экран
+      if (
+        !isCircuit &&
+        seg.p2.camera.z > state.activeCameraDepth &&
+        seg.p1.screen.y < LOGICAL_HEIGHT + 24 &&
+        (!isLowTier || seg.p1.screen.w >= 3.0) &&
+        Math.max(seg.p1.screen.x - seg.p1.screen.w * 1.14, seg.p2.screen.x - seg.p2.screen.w * 1.14) > -48
+      ) {
         _segDrawKind[n] = 2;
       }
       continue;
     }
 
     if (seg.p2.screen.y >= maxY) {
-      // На прибрежном шоссе низину за гребнем холма тоже рисуем в обратном проходе (без изменения maxY),
-      // чтобы при левом изгибе трассы не возникали дыры с просвечивающим океаном в береговой линии
-      if (!isCircuit && seg.p2.screen.y < LOGICAL_HEIGHT + 24) {
-        _segDrawKind[n] = 1;
+      // Низина за гребнем холма: полотно и правая обочина полностью перекрыты ближним холмом,
+      // поэтому на прибрежном шоссе вместо полного сегмента дороги (kind=1) рисуем только лёгкий береговой срез (kind=2),
+      // если он попадает в левую часть экрана (экономит до ~80% draw calls на холмах без дыр в береговой линии).
+      if (
+        !isCircuit &&
+        seg.p2.screen.y < LOGICAL_HEIGHT + 24 &&
+        (!isLowTier || seg.p1.screen.w >= 3.0) &&
+        Math.max(seg.p1.screen.x - seg.p1.screen.w * 1.14, seg.p2.screen.x - seg.p2.screen.w * 1.14) > -48
+      ) {
+        _segDrawKind[n] = 2;
       }
       continue;
     }
@@ -400,35 +445,85 @@ export function renderFrame(ctx) {
     maxY = seg.p2.screen.y;
   }
 
-  // 1а-бис. Смыкание дальней береговой линии от границы DRAW_DISTANCE до линии горизонта (устраняет обрыв в воду)
+  // 1а-бис. Смыкание дальней береговой линии от границы drawDist до линии горизонта (устраняет обрыв в воду)
   if (!isCircuit && farthestProjectedSeg) {
     renderHorizonCoastClosure(ctx, farthestProjectedSeg);
   }
 
-  // 1б. Обратный проход художника (от горизонта к камере): ближние холмы и береговые откосы чисто перекрывают дальние
-  for (let n = DRAW_DISTANCE - 1; n >= 0; n--) {
+  // 1б. Обратный проход художника (от горизонта к камере) с динамическим слиянием дальних субпиксельных сегментов
+  const mergeMinSlicePx = profile.roadMergeMinSlicePx || 0;
+  const mergeStartN = Math.max(22, Math.floor((profile.roadDetailMaxDist || 60) * 0.55));
+  const mergeMaxSpan = isLowTier ? 4 : (profile.tier === 'medium' ? 3 : 2);
+  const colorFreeMergeN = Math.max(mergeStartN + 12, Math.floor(drawDist * 0.58));
+
+  for (let n = drawDist - 1; n >= 0; n--) {
     const kind = _segDrawKind[n];
     if (kind === 0) continue;
-    const seg = segments[(baseSegment.index + n) % segments.length];
+    const farSeg = segments[(baseIdx + n) % totalSegs];
+
     if (kind === 1) {
-      renderSegment(ctx, seg, n, _segFogAlpha[n]);
+      if (
+        mergeMinSlicePx > 0 &&
+        n >= mergeStartN &&
+        !farSeg.isStartFinish &&
+        !farSeg.isCheckpoint &&
+        farSeg.skidMarks.length === 0 &&
+        (farSeg.p1.screen.y - farSeg.p2.screen.y) < mergeMinSlicePx
+      ) {
+        let nearN = n;
+        let nearSeg = farSeg;
+        const farTopY = farSeg.p2.screen.y;
+        const maxMergedH = mergeMinSlicePx * 2.2;
+
+        for (let span = 1; span < mergeMaxSpan; span++) {
+          const candN = n - span;
+          if (candN < mergeStartN || _segDrawKind[candN] !== 1) break;
+          const candSeg = segments[(baseIdx + candN) % totalSegs];
+          if (candSeg.isStartFinish || candSeg.isCheckpoint || candSeg.skidMarks.length > 0) break;
+          if (candN < colorFreeMergeN && candSeg.color.isDark !== farSeg.color.isDark) break;
+          if (Math.abs(candSeg.curve - farSeg.curve) > 1.8) break;
+          const mergedH = candSeg.p1.screen.y - farTopY;
+          if (mergedH <= 0 || mergedH > maxMergedH) break;
+
+          nearN = candN;
+          nearSeg = candSeg;
+        }
+
+        if (nearN !== n) {
+          _mergedRoadSeg.index = nearSeg.index;
+          _mergedRoadSeg.p1 = nearSeg.p1;
+          _mergedRoadSeg.p2 = farSeg.p2;
+          _mergedRoadSeg.color = nearSeg.color;
+          _mergedRoadSeg.clip = nearSeg.clip;
+          _mergedRoadSeg.projectedFrame = nearSeg.projectedFrame;
+          renderSegment(ctx, _mergedRoadSeg, nearN, _segFogAlpha[nearN]);
+          n = nearN;
+          continue;
+        }
+      }
+
+      renderSegment(ctx, farSeg, n, _segFogAlpha[n]);
     } else {
-      renderCoastalBackface(ctx, seg, n, _segFogAlpha[n]);
+      renderCoastalBackface(ctx, farSeg, n, _segFogAlpha[n]);
     }
   }
 
   // 1в. Слой поверхности мира: перспективная неоновая сетка на обочине, свет фар и отражения на мокром асфальте
-  renderNeonGroundGrid(ctx, baseSegment);
+  if (profile.enableNeonGrid) {
+    renderNeonGroundGrid(ctx, baseSegment);
+  }
   renderRoadHeadlights(ctx);
   renderWetRoadReflections(ctx, baseSegment);
 
   // 1г. Второй слой городской застройки в кольцевом режиме (спрайтовые небоскрёбы строго позади 3D-домов и улицы)
   if (isCircuit) {
-    for (let n = DRAW_DISTANCE - 1; n >= 0; n--) {
-      const seg = segments[(baseSegment.index + n) % segments.length];
+    const bgMaxN = isLowTier ? Math.min(drawDist - 1, Math.round(drawDist * 0.72)) : (drawDist - 1);
+    const bgMinRoadW = isLowTier ? 3.8 : 1.5;
+
+    for (let n = bgMaxN; n >= 0; n--) {
+      const seg = segments[(baseIdx + n) % totalSegs];
       if (seg.sprites.length === 0) continue;
-      const segCamZ = seg.p1.camera.z;
-      if (segCamZ <= MIN_SPRITE_CAM_Z) continue;
+      if (seg.p1.camera.z <= MIN_SPRITE_CAM_Z || seg.p1.screen.w < bgMinRoadW) continue;
 
       const spriteScale = seg.p1.screen.scale;
       const spriteBaseX = seg.p1.screen.x;
@@ -472,8 +567,8 @@ export function renderFrame(ctx) {
 
   // 2. Обратный проход (от горизонта к камере): дальние объекты рисуются сразу,
   // а всё, что ближе центра машины игрока, собирается в Z-сортируемую очередь переднего плана
-  for (let n = DRAW_DISTANCE - 1; n >= 0; n--) {
-    const segIndex = (baseSegment.index + n) % segments.length;
+  for (let n = drawDist - 1; n >= 0; n--) {
+    const segIndex = (baseIdx + n) % totalSegs;
     const seg = segments[segIndex];
     const segCamZ = seg.p1.camera.z;
     const distRatio = Math.max(0, n - basePercent) * invDrawDist;
@@ -495,7 +590,7 @@ export function renderFrame(ctx) {
     }
 
     // 2а. Отбойники сегмента
-    if (state.gameMode === 'circuit' && segCamZ > MIN_GUARDRAIL_CAM_Z && (seg.guardrailLeft || seg.guardrailRight)) {
+    if (isCircuit && segCamZ > MIN_GUARDRAIL_CAM_Z && (seg.guardrailLeft || seg.guardrailRight)) {
       const isEntirelyInFrontOfPlayer = !isDetachedGameOverCar && seg.p2.camera.z <= playerRearCamZ - 40;
       const isCrossingCameraToPlayer =
         !isDetachedGameOverCar &&
@@ -675,7 +770,9 @@ export function renderFrame(ctx) {
 
   // 4. Экранный слой внешних частиц, остаточные блики и линии скорости
   renderParticles(ctx, _hoodParticlesRendered ? 'foreground' : 'all');
-  flushAnamorphicFlares(ctx);
+  if (profile.enableAnamorphic) {
+    flushAnamorphicFlares(ctx);
+  }
   renderSpeedLines(ctx);
 
   if (hasRollTransform) {
@@ -684,4 +781,8 @@ export function renderFrame(ctx) {
 
   // 5. Приборная панель и интерфейс поверх 3D-сцены
   renderHUD(ctx);
+
+  if (scaleX !== 1 || scaleY !== 1) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }
 }

@@ -166,13 +166,14 @@ body {
   pointer-events: none;
 }
 
-/* Обёртка игры, сохраняющая пропорции экрана без полос прокрутки */
+/* Обёртка игры с изоляцией перерисовки и раскладки (contain: layout paint) */
 #game-wrapper {
   position: relative;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
+  contain: layout paint;
   box-shadow:
     0 0 54px rgba(255, 42, 133, 0.30),
     0 0 115px rgba(0, 229, 255, 0.16),
@@ -187,6 +188,8 @@ canvas {
   display: block;
   width: 100%;
   height: 100%;
+  /* Гладкое аппаратное билинейное масштабирование при сниженном renderScale на Low/Medium */
+  image-rendering: auto;
   touch-action: none;
 }
 
@@ -365,6 +368,7 @@ canvas {
   --pill-box-glow: rgba(0, 240, 255, 0.38);
 
   flex: 1;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -416,42 +420,53 @@ canvas {
     0 0 14px var(--pill-box-glow);
 }
 
-/* Балансировка акцентов и компактная посадка 5 строк в меню настроек */
+/* Компактная посадка 6 строк настроек и единая цветовая схема для всех кнопок параметров */
 .settings-panel {
-  max-width: 576px;
-  gap: 5px;
-  margin-bottom: 10px;
+  max-width: 604px;
+  gap: 4px;
+  margin-bottom: 9px;
 }
 
 .settings-panel .setup-row {
-  gap: 18px;
-  padding: 5px 9px 5px 14px;
+  gap: 14px;
+  padding: 4.5px 8px 4.5px 13px;
   border-left-color: rgba(0, 240, 255, 0.65);
 }
 
 .settings-panel .setup-label {
   color: #efe7ff;
-  font-size: clamp(10.5px, 1.28vw, 12.5px);
-  letter-spacing: 0.9px;
+  font-size: clamp(10px, 1.22vw, 12px);
+  letter-spacing: 0.85px;
   text-align: left;
   text-shadow: 0 0 8px rgba(239, 231, 255, 0.22);
 }
 
+/* Единая ширина колонки опций вмещает все 4 кнопки качества графики (включая «УЛЬТРА») без переносов */
 .settings-panel .setup-options {
-  flex: 0 0 232px;
+  flex: 0 0 268px;
   gap: 4px;
   padding: 2px;
   background: rgba(6, 1, 16, 0.68);
   border-color: rgba(255, 255, 255, 0.06);
 }
 
+.settings-panel .setup-options.quality-options {
+  gap: 3px;
+}
+
 .settings-panel .mode-pill {
-  padding: 4.5px 7px;
-  font-size: clamp(9.5px, 1.1vw, 11px);
+  padding: 4px 6px;
+  font-size: clamp(9.5px, 1.08vw, 11px);
   font-weight: 700;
   color: #8c78b3;
 }
 
+.settings-panel .quality-options .mode-pill {
+  padding: 4px 4px;
+  letter-spacing: 0.2px;
+}
+
+/* Единый цвет и подсветка для всех активных переключателей в меню настроек */
 .settings-panel .mode-pill.active {
   background: linear-gradient(180deg, rgba(0, 240, 255, 0.22) 0%, rgba(0, 140, 210, 0.16) 100%);
   border-color: rgba(0, 240, 255, 0.72);
@@ -462,23 +477,12 @@ canvas {
     0 0 8px rgba(0, 240, 255, 0.22);
 }
 
-/* Фирменный градиентный акцент для активного режима «Мокрый неон» */
-.settings-panel .mode-pill[data-surface="wet"].active {
-  background: linear-gradient(180deg, rgba(255, 42, 133, 0.34) 0%, rgba(0, 200, 255, 0.22) 100%);
-  border-color: rgba(255, 92, 178, 0.82);
-  color: #fff3fa;
-  text-shadow: 0 0 8px rgba(255, 42, 133, 0.60);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.24),
-    0 0 10px rgba(255, 42, 133, 0.34);
-}
-
 /* Неброский выпадающий раздел тестовых настроек */
 .dev-settings-section {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   margin-top: 2px;
 }
 
@@ -522,7 +526,7 @@ canvas {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
 .dev-setup-row {
@@ -776,6 +780,10 @@ canvas {
   #touch-controls.active {
     display: flex;
   }
+  /* Экономия мобильного GPU: облегчаем многослойные тени обёртки вокруг активного канваса */
+  #game-wrapper {
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.80);
+  }
   /* Экономия мобильного GPU: отключаем тяжёлый blur поверх 60 FPS канваса */
   .overlay {
     -webkit-backdrop-filter: none;
@@ -892,22 +900,27 @@ canvas {
     font-size: 9.5px;
   }
   .settings-panel {
-    gap: 3px;
+    gap: 2.5px;
     margin-bottom: 5px;
   }
   .settings-panel .setup-row {
-    gap: 10px;
-    padding: 3px 6px 3px 9px;
+    gap: 8px;
+    padding: 2.5px 5px 2.5px 8px;
   }
   .settings-panel .setup-label {
-    font-size: 9px;
+    font-size: 8.8px;
   }
   .settings-panel .setup-options {
-    flex: 0 0 174px;
+    flex: 0 0 212px;
   }
   .settings-panel .mode-pill {
     padding: 3px 4px;
-    font-size: 8.8px;
+    font-size: 8.6px;
+  }
+  .settings-panel .quality-options .mode-pill {
+    padding: 3px 2px;
+    font-size: 8.1px;
+    letter-spacing: 0.1px;
   }
   .dev-settings-toggle {
     font-size: 9px;
@@ -955,7 +968,7 @@ canvas {
   }
   .settings-panel .setup-row {
     gap: 3px;
-    padding: 3.5px 7px;
+    padding: 3px 6px;
   }
   .settings-panel .setup-options {
     flex: 1 1 auto;
@@ -965,6 +978,10 @@ canvas {
     font-size: 9px;
     padding: 4px 3px;
     gap: 3px;
+  }
+  .settings-panel .quality-options .mode-pill {
+    font-size: 8.4px;
+    padding: 3.5px 2px;
   }
 }
 

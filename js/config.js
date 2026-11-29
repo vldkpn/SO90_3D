@@ -54,6 +54,94 @@ const CIRCUIT_RIVALS = [
   createRival('DRIFT',   '08', '#4cc9f0', '#3a0ca3', 0.85)
 ];
 
+/**
+ * Пресеты производительности графики для слабых, средних и мощных устройств.
+ * Управляют реальным бюджетом пикселей, дальностью прорисовки, слиянием дальних сегментов,
+ * порогами LOD автомобилей/зданий и частотой обновления кэша HUD.
+ */
+export const QUALITY_PRESETS = deepFreeze({
+  low: {
+    renderScale: 0.65,             // Масштаб внутреннего буфера канваса (~2.37× меньше пикселей)
+    drawDistance: 135,             // Активная дальность прорисовки сегментов трассы
+    roadMergeMinSlicePx: 1.35,     // Порог экранной высоты (px) для объединения дальних сегментов дороги
+    roadDetailMaxDist: 55,         // Максимальная дистанция (в сегментах) мелких деталей полотна
+    enableGrooves: false,          // Отключение накатанной колеи на полотне
+    enableNeonGrid: false,         // Отключение перспективной неоновой сетки на обочине
+    enableCoastalFoam: false,      // Отключение анимированной пены прибоя
+    enableCameraRoll: false,       // Отключение поворота матрицы всего канваса в виражах (быстрый путь fillRect)
+    enableAnamorphic: false,       // Отключение анаморфных лучей оптики
+    enableBodyLightSweep: false,   // Отключение бегущего блика по кузову игрока
+    enableSoftShadows: false,      // Плоская 1-слойная тень под авто вместо 5-слойной полутени
+    carSilhouetteLodW: 18.0,       // Ширина авто (px), ниже которой рисуется ультра-быстрый силуэт
+    carMidLodW: 44.0,              // Ширина авто (px), ниже которой пропускаются колёсные диски, паттерны и номера
+    buildingDetailMinSpanPx: 14.0, // Минимальная ширина боковой стены 3D-дома (px) для отрисовки окон
+    oceanWaveMult: 0.35,           // Множитель числа перспективных рядов волн на океане
+    maxParticles: 70,              // Верхний предел активных частиц дыма и искр
+    hudUpdateIntervalMs: 50,       // Интервал обновления offscreen-кэша HUD (~20 Гц)
+    disableAutoScale: false        // Разрешить плавный авто-скейлер эффектов при просадках FPS
+  },
+  medium: {
+    renderScale: 0.80,             // ~1.56× меньше пикселей при сохранении чёткости силуэтов
+    drawDistance: 210,
+    roadMergeMinSlicePx: 0.80,
+    roadDetailMaxDist: 85,
+    enableGrooves: true,
+    enableNeonGrid: true,
+    enableCoastalFoam: true,
+    enableCameraRoll: false,       // Сохраняем единичную матрицу канваса без rotated rasterization
+    enableAnamorphic: true,
+    enableBodyLightSweep: true,
+    enableSoftShadows: false,
+    carSilhouetteLodW: 12.0,
+    carMidLodW: 28.0,
+    buildingDetailMinSpanPx: 8.0,
+    oceanWaveMult: 0.65,
+    maxParticles: 150,
+    hudUpdateIntervalMs: 33,       // ~30 Гц для кэша HUD
+    disableAutoScale: false
+  },
+  high: {
+    renderScale: 1.0,              // Нативное логическое разрешение 960×540 (или 720×540 на 4:3)
+    drawDistance: 265,
+    roadMergeMinSlicePx: 0.45,     // Слияние только субпиксельных (< 0.45 px) дальних срезов
+    roadDetailMaxDist: 120,
+    enableGrooves: true,
+    enableNeonGrid: true,
+    enableCoastalFoam: true,
+    enableCameraRoll: true,
+    enableAnamorphic: true,
+    enableBodyLightSweep: true,
+    enableSoftShadows: true,
+    carSilhouetteLodW: 8.5,
+    carMidLodW: 14.0,              // Сниженный порог среднего LOD уменьшает заметность переключений деталей
+    buildingDetailMinSpanPx: 4.0,
+    oceanWaveMult: 1.0,
+    maxParticles: 260,
+    hudUpdateIntervalMs: 16,       // До 60 Гц
+    disableAutoScale: false
+  },
+  ultra: {
+    renderScale: 1.0,              // Строго нативное разрешение без динамического понижения
+    drawDistance: 300,             // Максимальная исходная дальность прорисовки (300 сегментов)
+    roadMergeMinSlicePx: 0,        // Без слияния дальних сегментов — 100% исходная геометрия полотна
+    roadDetailMaxDist: 120,
+    enableGrooves: true,
+    enableNeonGrid: true,
+    enableCoastalFoam: true,
+    enableCameraRoll: true,
+    enableAnamorphic: true,
+    enableBodyLightSweep: true,
+    enableSoftShadows: true,
+    carSilhouetteLodW: 8.5,        // Исходный порог дальнего силуэта (без пропадания элементов вблизи)
+    carMidLodW: 0,                 // Средний LOD полностью отключён — все детали машин без скачков
+    buildingDetailMinSpanPx: 4.0,
+    oceanWaveMult: 1.0,
+    maxParticles: 260,
+    hudUpdateIntervalMs: 0,        // Мгновенное обновление кэша HUD при любых изменениях
+    disableAutoScale: true         // Авто-скейлер отключён — качество и дальность фиксированы на максимуме
+  }
+});
+
 export const GAME_CONFIG = deepFreeze({
   // Параметры виртуального экрана, камеры и дальности прорисовки
   screen: {
@@ -62,11 +150,14 @@ export const GAME_CONFIG = deepFreeze({
     logicalHeight: 540,        // Фиксированное внутреннее вертикальное разрешение канваса (px)
     fieldOfView: 100,          // Базовый угол обзора камеры в градусах (динамически растёт на скорости)
     cameraHeight: 1150,        // Высота подвеса камеры над полотном дороги (мир. ед.)
-    drawDistance: 300,         // Дальность отрисовки трассы вперёд (в количестве сегментов)
+    drawDistance: 300,         // Максимальная дальность отрисовки трассы вперёд (размер буферов)
     fogDensity: 0.6,           // Плотность экспоненциальной дымки у горизонта
     starCount: 65,             // Количество мерцающих звёзд на ночном небе
     maxFrameDeltaSec: 0.05     // Верхний предел шага симуляции dt (50 мс = минимум 20 FPS, защита от туннелирования)
   },
+
+  // Ссылка на таблицу пресетов графики
+  qualityPresets: QUALITY_PRESETS,
 
   // Геометрия дорожного полотна
   road: {
@@ -175,15 +266,18 @@ export const GAME_CONFIG = deepFreeze({
     speedLinesMinKmh: 275,        // Порог скорости для появления периферийных неоновых штрихов воздуха (км/ч)
     speedLinesCount: 8,           // Базовое количество периферийных штрихов на максимальной скорости
     lensFlareGhostCount: 3,       // Количество шестиугольных бликов объектива на оси закатного солнца
-    autoScaleLowFps: 48,          // Порог FPS, ниже которого микро-скейлер уменьшает дальность бликов и сетки
-    autoScaleHighFps: 57,         // Порог FPS для плавного возврата максимальной детализации эффектов
-    autoScaleHoldSec: 1.5,        // Время удержания низкого FPS до срабатывания авто-скейлера (сек)
-    autoScaleMinQuality: 0.45     // Нижний предел коэффициента детализации спецэффектов на слабых устройствах
+    autoScaleLowFps: 46,          // Порог FPS, ниже которого авто-скейлер снижает детализацию, дальность и масштаб рендера
+    autoScaleHighFps: 56,         // Порог FPS для плавного возврата детализации
+    autoScaleHoldSec: 1.25,       // Время удержания низкого FPS до срабатывания шага авто-скейлера (сек)
+    autoScaleMinQuality: 0.40,    // Нижний предел коэффициента детализации спецэффектов на слабых устройствах
+    autoScaleMinRenderScale: 0.56,// Нижний предел динамического масштаба буфера канваса при критических просадках
+    autoScaleMinDrawDistance: 115 // Нижний предел активной дальности прорисовки (в сегментах)
   },
 
   // Настройки графики и звука по умолчанию (переопределяются сохранением игрока из localStorage)
   settings: {
     language: 'ru',               // Язык интерфейса и HUD: 'ru' (Русский) | 'en' (English)
+    graphicsQuality: 'high',      // Профиль графики: 'low' | 'medium' | 'high' | 'ultra'
     particlesEnabled: true,       // Отрисовка дыма, пыли обочины и искр
     lightStyle: 'hard',           // Стиль света и теней: 'hard' (чёткий ретро-стиль) | 'soft' (мягкие градиенты и ореолы)
     roadSurface: 'wet',           // Покрытие трассы: 'dry' (классическое сухое) | 'wet' (мокрый неон с отражениями и бликами)
