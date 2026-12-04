@@ -26,11 +26,15 @@ import {
   renderSpeedLines
 } from './renderCore.js';
 import {
+  OCEAN_SHORE_NORM,
+  getTrackSeaLevelY,
   renderBackground,
   renderHorizonCoastClosure
 } from './renderBackdrop.js';
 import {
+  MAX_ROAD_BATCH_SEGS,
   renderSegment,
+  renderRoadSpanBatch,
   renderCoastalBackface,
   renderNeonGroundGrid,
   renderRoadHeadlights,
@@ -50,6 +54,9 @@ import { renderTrafficCar, renderPlayerCar } from './renderCars.js';
 const particleColorCache = new Map();
 const softParticleSpriteCache = new Map();
 const SOFT_PARTICLE_TEX_SIZE = 48;
+
+// Постоянный коэффициент начала сухого пляжа слева от трассы (синхронизирован с BEACH_WET_NORM в renderRoad.js)
+const COAST_SOLID_LAND_NORM = 2.45;
 
 // Типы 3D-объектов в единой очереди сортировки переднего плана (от дальних к ближним по camera.z)
 const FG_KIND_PLAYER_CAR = 0;
@@ -158,7 +165,6 @@ function parseParticleColor(color) {
     }
   }
 
-  // Плавное FIFO-вытеснение старейшей записи без полного сброса кэша
   if (particleColorCache.size >= 256) {
     particleColorCache.delete(particleColorCache.keys().next().value);
   }
@@ -197,7 +203,6 @@ function getSoftParticleSprite(c) {
     octx.fill();
   }
 
-  // Плавное FIFO-вытеснение исключает пересоздание десятков offscreen-канвасов посреди кадра
   if (softParticleSpriteCache.size >= 64) {
     softParticleSpriteCache.delete(softParticleSpriteCache.keys().next().value);
   }
@@ -206,25 +211,28 @@ function getSoftParticleSprite(c) {
 }
 
 /**
- * Отрисовка системы частиц с фильтрацией по 3D-слою ('hood' — из-под переднего капота за кабиной,
- * 'foreground' — шины, пыль, выхлоп и внешние искры поверх машины, 'all' — все частицы).
+ * Отрисовка системы частиц с фильтрацией по 3D-слою ('hood' | 'foreground' | 'all').
+ * Клубы дыма всегда круглые и объединяются в пакетные пути по цвету и квантованной прозрачности
+ * (в 4–8 раз меньше вызовов ctx.fill() без деградации в квадраты).
  */
 function renderParticles(ctx, layerMode = 'all') {
   if (!state.settings.particlesEnabled) return;
   const particles = state.particles;
-  if (!particles.length) return;
+  const count = particles.length;
+  if (!count) return;
 
   const onlyHood = layerMode === 'hood';
   const skipHood = layerMode === 'foreground';
   const LOGICAL_WIDTH = state.logicalWidth;
-  const profile = getActiveRenderProfile();
+  const isLowTier = getActiveRenderProfile().tier === 'low';
   const isSoftLight = state.settings.lightStyle === 'soft';
-  const fastRectParticles = profile.tier === 'low';
 
-  ctx.save();
+  const prevAlpha = ctx.globalAlpha;
+  const prevComp = ctx.globalCompositeOperation;
+  let activeComposite = prevComp;
+
   if (isSoftLight) {
-    let activeComposite = 'source-over';
-    for (let i = 0; i < particles.length; i++) {
+    for (let i = 0; i < count; i++) {
       const p = particles[i];
       const isHood = Boolean(p.isHood);
       if ((onlyHood && !isHood) || (skipHood && isHood)) continue;
@@ -241,46 +249,67 @@ function renderParticles(ctx, layerMode = 'all') {
         continue;
       }
 
-      const targetComposite = c.isLuminous ? 'screen' : 'source-over';
+      const targetComposite = (!isLowTier && c.isLuminous) ? 'screen' : 'source-over';
       if (targetComposite !== activeComposite) {
         ctx.globalCompositeOperation = targetComposite;
         activeComposite = targetComposite;
       }
 
-      ctx.globalAlpha = c.isLuminous ? alpha : c.a * alpha;
+      ctx.globalAlpha = prevAlpha * (c.isLuminous ? alpha : c.a * alpha);
       ctx.drawImage(getSoftParticleSprite(c), p.x - r, p.y - r, r * 2, r * 2);
     }
   } else {
     let lastColor = '';
-    for (let i = 0; i < particles.length; i++) {
+    let lastAlpha = -1;
+    let batchOpen = false;
+
+    for (let i = 0; i < count; i++) {
       const p = particles[i];
       const isHood = Boolean(p.isHood);
       if ((onlyHood && !isHood) || (skipHood && isHood)) continue;
 
-      const alpha = MathUtil.clamp(p.life / p.maxLife, 0, 1);
-      if (alpha <= 0.01) continue;
+      const rawAlpha = MathUtil.clamp(p.life / p.maxLife, 0, 1);
+      if (rawAlpha <= 0.02) continue;
 
       const r = p.size;
       if (p.x + r < -16 || p.x - r > LOGICAL_WIDTH + 16 || p.y + r < -16 || p.y - r > LOGICAL_HEIGHT + 16) {
         continue;
       }
 
-      ctx.globalAlpha = alpha;
-      if (p.color !== lastColor) {
-        ctx.fillStyle = p.color;
-        lastColor = p.color;
-      }
-      if (fastRectParticles || r <= 2.4) {
-        // На профиле Low и для мелких искр избегаем тесселяции окружности arc()
-        ctx.fillRect(p.x - r, p.y - r, r * 2, r * 2);
-      } else {
+      const qAlpha = Math.round(rawAlpha * 20) * 0.05;
+      if (qAlpha !== lastAlpha || p.color !== lastColor) {
+        if (batchOpen) {
+          ctx.fill();
+        }
         ctx.beginPath();
+        batchOpen = true;
+        if (qAlpha !== lastAlpha) {
+          ctx.globalAlpha = prevAlpha * qAlpha;
+          lastAlpha = qAlpha;
+        }
+        if (p.color !== lastColor) {
+          ctx.fillStyle = p.color;
+          lastColor = p.color;
+        }
+      }
+
+      if (r <= 2.2) {
+        ctx.rect(p.x - r, p.y - r, r * 2, r * 2);
+      } else {
+        ctx.moveTo(p.x + r, p.y);
         ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
-        ctx.fill();
       }
     }
+
+    if (batchOpen) {
+      ctx.fill();
+    }
   }
-  ctx.restore();
+
+  ctx.globalAlpha = prevAlpha;
+  if (activeComposite !== prevComp) {
+    ctx.globalCompositeOperation = prevComp;
+  }
 }
 
 /**
@@ -303,15 +332,12 @@ export function renderFrame(ctx) {
   const segments = state.segments;
   const trackLength = state.trackLength;
 
-  // Синхронизируем единый масштабный трансформ логического пространства (logicalWidth × 540) с фактическим буфером канваса.
-  // При renderScale < 1.0 буфер физически меньше в ~1.5..2.4× по пикселям, но вся геометрия остаётся в логических координатах.
+  // Синхронизируем масштабный трансформ логического пространства (logicalWidth × 540) с физическим буфером канваса
   const canvasEl = ctx.canvas;
   const scaleX = canvasEl && LOGICAL_WIDTH > 0 ? canvasEl.width / LOGICAL_WIDTH : 1;
   const scaleY = canvasEl && LOGICAL_HEIGHT > 0 ? canvasEl.height / LOGICAL_HEIGHT : 1;
   ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
 
-  // На профилях Low/Medium отключаем вращение всей матрицы контекста (ctx.rotate), чтобы Skia/GPU
-  // использовали аппаратный быстрый путь fillRect/drawImage без повёрнутой полигональной растеризации.
   const absRoll = Math.abs(state.cameraRoll);
   const hasRollTransform = profile.enableCameraRoll && absRoll > 0.0012;
   if (hasRollTransform) {
@@ -334,6 +360,8 @@ export function renderFrame(ctx) {
   const drawDist = Math.min(DRAW_DISTANCE, Math.max(60, profile.drawDistance || DRAW_DISTANCE));
   const invDrawDist = 1 / drawDist;
   const isLowTier = profile.tier === 'low';
+  const isUltra = profile.tier === 'ultra';
+  const isCircuit = state.gameMode === 'circuit';
 
   const baseSegment = findSegment(state.position);
   const baseIdx = baseSegment.index;
@@ -349,21 +377,29 @@ export function renderFrame(ctx) {
   const effectiveCamWorldX = effectiveCamXNorm * ROAD_WIDTH;
   const cameraWorldY = playerY + CAMERA_HEIGHT;
 
-  // Передаём точную мировую высоту камеры, чтобы плоский океан сохранял строгую горизонталь на холмах
-  renderBackground(ctx, cameraWorldY);
-
   // Запас +18px снизу гарантирует закрытие нижних углов экрана при максимальном угле крена камеры
   let maxY = LOGICAL_HEIGHT + 18 + Math.max(0, state.cameraPitch);
 
-  // C1-непрерывный квадратичный интеграл кривизны от точной позиции камеры внутри baseSegment:
-  // полностью устраняет пилообразный скачок дороги и машин при смене сегмента (basePercent: 0.999 -> 0.000)
+  // C1-непрерывный квадратичный интеграл кривизны от точной позиции камеры внутри baseSegment
   let x = 0.5 * baseSegment.curve * basePercent * basePercent;
   let dx = -(baseSegment.curve * basePercent);
 
-  const isCircuit = state.gameMode === 'circuit';
   let farthestProjectedSeg = null;
 
-  // 1а. Прямой проход (от камеры к горизонту): проекция вершин, расчёт линии отсечения холмов (seg.clip) и видимости
+  // Геометрические границы видимого окна океана (вычисляются в ходе проекции ДО отрисовки фона):
+  // исключают заливку воды под той частью экрана, которая на 100% закрыта пляжем, дорогой и обочиной.
+  const rollMarginX = hasRollTransform ? 48 : 0;
+  const rollBottomPad = hasRollTransform ? 84 : 24;
+  const leftCheckEdge = -46;
+  const rightScreenEdge = LOGICAL_WIDTH + rollMarginX;
+  const horizonY = LOGICAL_HEIGHT * 0.50 + state.cameraPitch;
+  let oceanMaxX = isCircuit ? -rollMarginX : -Infinity;
+  let fullLandCoverTopY = LOGICAL_HEIGHT + rollBottomPad;
+  let trackingBottomCover = !isCircuit;
+  let hasBottomAnchor = false;
+
+  // 1а. Прямой проход (чистая математика проекции вершин без обращений к ctx):
+  // рассчитывает экранные координаты, линию отсечения холмов (seg.clip) и точную видимую область океана
   for (let n = 0; n < drawDist; n++) {
     const segIndex = (baseIdx + n) % totalSegs;
     const seg = segments[segIndex];
@@ -412,8 +448,8 @@ export function renderFrame(ctx) {
       continue;
     }
 
+    let drawKind = 0;
     if (seg.p2.screen.y >= seg.p1.screen.y) {
-      // Обратный склон холма за перегибом на шоссе: рисуем только если левая береговая кромка реально попадает в экран
       if (
         !isCircuit &&
         seg.p2.camera.z > state.activeCameraDepth &&
@@ -421,90 +457,165 @@ export function renderFrame(ctx) {
         (!isLowTier || seg.p1.screen.w >= 3.0) &&
         Math.max(seg.p1.screen.x - seg.p1.screen.w * 1.14, seg.p2.screen.x - seg.p2.screen.w * 1.14) > -48
       ) {
-        _segDrawKind[n] = 2;
+        drawKind = 2;
       }
-      continue;
-    }
-
-    if (seg.p2.screen.y >= maxY) {
-      // Низина за гребнем холма: полотно и правая обочина полностью перекрыты ближним холмом,
-      // поэтому на прибрежном шоссе вместо полного сегмента дороги (kind=1) рисуем только лёгкий береговой срез (kind=2),
-      // если он попадает в левую часть экрана (экономит до ~80% draw calls на холмах без дыр в береговой линии).
+    } else if (seg.p2.screen.y >= maxY) {
       if (
         !isCircuit &&
         seg.p2.screen.y < LOGICAL_HEIGHT + 24 &&
         (!isLowTier || seg.p1.screen.w >= 3.0) &&
         Math.max(seg.p1.screen.x - seg.p1.screen.w * 1.14, seg.p2.screen.x - seg.p2.screen.w * 1.14) > -48
       ) {
-        _segDrawKind[n] = 2;
+        drawKind = 2;
       }
-      continue;
+    } else {
+      drawKind = 1;
+      maxY = seg.p2.screen.y;
     }
 
-    _segDrawKind[n] = 1;
-    maxY = seg.p2.screen.y;
+    _segDrawKind[n] = drawKind;
+
+    // Отслеживаем непрерывное полноширинное покрытие нижней части экрана сушей и правую границу видимой воды
+    if (!isCircuit) {
+      const wetX1 = seg.p1.screen.x - seg.p1.screen.w * COAST_SOLID_LAND_NORM;
+      const wetX2 = seg.p2.screen.x - seg.p2.screen.w * COAST_SOLID_LAND_NORM;
+
+      if (trackingBottomCover) {
+        if (
+          drawKind === 1 &&
+          (!hasBottomAnchor ? seg.p1.screen.y >= LOGICAL_HEIGHT + (hasRollTransform ? 48 : 8) : true) &&
+          wetX1 <= leftCheckEdge &&
+          wetX2 <= leftCheckEdge
+        ) {
+          hasBottomAnchor = true;
+          fullLandCoverTopY = seg.p2.screen.y;
+        } else {
+          trackingBottomCover = false;
+        }
+      }
+
+      if (!trackingBottomCover) {
+        if (drawKind !== 0) {
+          const maxSegWetX = wetX1 > wetX2 ? wetX1 : wetX2;
+          if (maxSegWetX > oceanMaxX) oceanMaxX = maxSegWetX;
+        } else if (isLowTier && seg.p2.camera.z > state.activeCameraDepth && seg.p1.screen.w < 3.0 && seg.p1.screen.y > horizonY) {
+          // Учитываем мелкие (< 3px) дальние обратные склоны, пропущенные на профиле Low
+          const maxRoadX = seg.p1.screen.x > seg.p2.screen.x ? seg.p1.screen.x : seg.p2.screen.x;
+          if (maxRoadX > oceanMaxX) oceanMaxX = maxRoadX;
+        }
+      }
+    }
   }
 
-  // 1а-бис. Смыкание дальней береговой линии от границы drawDist до линии горизонта (устраняет обрыв в воду)
+  // Учитываем кромку замыкающего мыса у самого горизонта для точной правой границы воды
+  let oceanMaxY = LOGICAL_HEIGHT + rollBottomPad;
+  if (!isCircuit) {
+    if (!farthestProjectedSeg || farthestProjectedSeg.p2.camera.z <= state.activeCameraDepth) {
+      oceanMaxX = rightScreenEdge;
+    } else {
+      const fp2 = farthestProjectedSeg.p2;
+      const seaLevelY = getTrackSeaLevelY();
+      const elev2 = Math.max(0, fp2.world.y - seaLevelY);
+      const slopeOut2 = Math.min(2.1, Math.max(0, elev2 - 180) * 0.00055);
+      const shoreX2 = fp2.screen.x - fp2.screen.w * (OCEAN_SHORE_NORM + slopeOut2);
+      const dxSeg = MathUtil.clamp((fp2.screen.x - farthestProjectedSeg.p1.screen.x) * 6, -90, 90);
+      const horizonShoreX = MathUtil.clamp(shoreX2 + dxSeg, -48, LOGICAL_WIDTH + 48);
+      const closureMaxX = shoreX2 > horizonShoreX ? shoreX2 : horizonShoreX;
+      if (closureMaxX > oceanMaxX) oceanMaxX = closureMaxX;
+
+      if (hasBottomAnchor) {
+        oceanMaxY = Math.min(oceanMaxY, fullLandCoverTopY + 6);
+      }
+      oceanMaxX = Math.min(rightScreenEdge, oceanMaxX + 6);
+    }
+  }
+
+  // 1а-фон. Отрисовка неба, гор и усечённой по видимому окну [oceanMaxX × oceanMaxY] глади океана
+  renderBackground(ctx, cameraWorldY, oceanMaxX, oceanMaxY);
+
+  // 1а-бис. Смыкание дальней береговой линии от границы drawDist до линии горизонта
   if (!isCircuit && farthestProjectedSeg) {
     renderHorizonCoastClosure(ctx, farthestProjectedSeg);
   }
 
-  // 1б. Обратный проход художника (от горизонта к камере) с динамическим слиянием дальних субпиксельных сегментов
+  // 1б. Обратный проход художника (от горизонта к камере):
+  // - у самого горизонта объединяет субпиксельные срезы в 1 четырёхугольник (_mergedRoadSeg),
+  // - на всей остальной трассе группирует одноцветные полосы по RUMBLE_LENGTH в renderRoadSpanBatch (в 3–5× меньше draw calls).
   const mergeMinSlicePx = profile.roadMergeMinSlicePx || 0;
-  const mergeStartN = Math.max(22, Math.floor((profile.roadDetailMaxDist || 60) * 0.55));
   const mergeMaxSpan = isLowTier ? 4 : (profile.tier === 'medium' ? 3 : 2);
-  const colorFreeMergeN = Math.max(mergeStartN + 12, Math.floor(drawDist * 0.58));
+  const colorFreeMergeN = Math.max(24, Math.floor(drawDist * 0.58));
+  const fogZoneStartN = Math.floor(drawDist * 0.68);
 
   for (let n = drawDist - 1; n >= 0; n--) {
     const kind = _segDrawKind[n];
     if (kind === 0) continue;
     const farSeg = segments[(baseIdx + n) % totalSegs];
 
-    if (kind === 1) {
-      if (
-        mergeMinSlicePx > 0 &&
-        n >= mergeStartN &&
-        !farSeg.isStartFinish &&
-        !farSeg.isCheckpoint &&
-        farSeg.skidMarks.length === 0 &&
-        (farSeg.p1.screen.y - farSeg.p2.screen.y) < mergeMinSlicePx
-      ) {
-        let nearN = n;
-        let nearSeg = farSeg;
-        const farTopY = farSeg.p2.screen.y;
-        const maxMergedH = mergeMinSlicePx * 2.2;
+    if (kind === 2) {
+      renderCoastalBackface(ctx, farSeg, n, _segFogAlpha[n]);
+      continue;
+    }
 
-        for (let span = 1; span < mergeMaxSpan; span++) {
-          const candN = n - span;
-          if (candN < mergeStartN || _segDrawKind[candN] !== 1) break;
-          const candSeg = segments[(baseIdx + candN) % totalSegs];
-          if (candSeg.isStartFinish || candSeg.isCheckpoint || candSeg.skidMarks.length > 0) break;
-          if (candN < colorFreeMergeN && candSeg.color.isDark !== farSeg.color.isDark) break;
-          if (Math.abs(candSeg.curve - farSeg.curve) > 1.8) break;
-          const mergedH = candSeg.p1.screen.y - farTopY;
-          if (mergedH <= 0 || mergedH > maxMergedH) break;
+    if (farSeg.isStartFinish || farSeg.isCheckpoint) {
+      renderSegment(ctx, farSeg, n, _segFogAlpha[n]);
+      continue;
+    }
 
-          nearN = candN;
-          nearSeg = candSeg;
-        }
+    // Сверхдальняя зона у горизонта: слияние субпиксельных срезов в одиночную трапецию поверх чередования полос
+    if (
+      mergeMinSlicePx > 0 &&
+      n >= colorFreeMergeN &&
+      farSeg.skidMarks.length === 0 &&
+      (farSeg.p1.screen.y - farSeg.p2.screen.y) < mergeMinSlicePx
+    ) {
+      let nearN = n;
+      let nearSeg = farSeg;
+      const farTopY = farSeg.p2.screen.y;
+      const maxMergedH = mergeMinSlicePx * 2.4;
 
-        if (nearN !== n) {
-          _mergedRoadSeg.index = nearSeg.index;
-          _mergedRoadSeg.p1 = nearSeg.p1;
-          _mergedRoadSeg.p2 = farSeg.p2;
-          _mergedRoadSeg.color = nearSeg.color;
-          _mergedRoadSeg.clip = nearSeg.clip;
-          _mergedRoadSeg.projectedFrame = nearSeg.projectedFrame;
-          renderSegment(ctx, _mergedRoadSeg, nearN, _segFogAlpha[nearN]);
-          n = nearN;
-          continue;
-        }
+      for (let span = 1; span < mergeMaxSpan; span++) {
+        const candN = n - span;
+        if (candN < colorFreeMergeN || _segDrawKind[candN] !== 1) break;
+        const candSeg = segments[(baseIdx + candN) % totalSegs];
+        if (candSeg.isStartFinish || candSeg.isCheckpoint || candSeg.skidMarks.length > 0) break;
+        if (Math.abs(candSeg.curve - farSeg.curve) > 1.8) break;
+        const mergedH = candSeg.p1.screen.y - farTopY;
+        if (mergedH <= 0 || mergedH > maxMergedH) break;
+
+        nearN = candN;
+        nearSeg = candSeg;
       }
 
-      renderSegment(ctx, farSeg, n, _segFogAlpha[n]);
+      if (nearN !== n) {
+        _mergedRoadSeg.index = nearSeg.index;
+        _mergedRoadSeg.p1 = nearSeg.p1;
+        _mergedRoadSeg.p2 = farSeg.p2;
+        _mergedRoadSeg.color = nearSeg.color;
+        _mergedRoadSeg.clip = nearSeg.clip;
+        _mergedRoadSeg.projectedFrame = nearSeg.projectedFrame;
+        renderSegment(ctx, _mergedRoadSeg, nearN, _segFogAlpha[nearN]);
+        n = nearN;
+        continue;
+      }
+    }
+
+    // Межсегментный криволинейный батчинг одноцветных полос полотна (на Ultra отключён ради 100% посегментного шейдинга)
+    const maxBatchSpan = isUltra ? 1 : (n > fogZoneStartN ? 3 : MAX_ROAD_BATCH_SEGS);
+    let nearN = n;
+    for (let span = 1; span < maxBatchSpan; span++) {
+      const candN = n - span;
+      if (candN < 0 || _segDrawKind[candN] !== 1) break;
+      const candSeg = segments[(baseIdx + candN) % totalSegs];
+      if (candSeg.isStartFinish || candSeg.isCheckpoint) break;
+      if (candSeg.color !== farSeg.color) break;
+      nearN = candN;
+    }
+
+    if (nearN < n) {
+      renderRoadSpanBatch(ctx, segments, baseIdx, nearN, n, _segFogAlpha);
+      n = nearN;
     } else {
-      renderCoastalBackface(ctx, farSeg, n, _segFogAlpha[n]);
+      renderSegment(ctx, farSeg, n, _segFogAlpha[n]);
     }
   }
 
@@ -515,10 +626,10 @@ export function renderFrame(ctx) {
   renderRoadHeadlights(ctx);
   renderWetRoadReflections(ctx, baseSegment);
 
-  // 1г. Второй слой городской застройки в кольцевом режиме (спрайтовые небоскрёбы строго позади 3D-домов и улицы)
+  // 1г. Второй слой городской застройки в кольцевом режиме (спрайтовые небоскрёбы позади 3D-домов)
   if (isCircuit) {
-    const bgMaxN = isLowTier ? Math.min(drawDist - 1, Math.round(drawDist * 0.72)) : (drawDist - 1);
-    const bgMinRoadW = isLowTier ? 3.8 : 1.5;
+    const bgMaxN = isLowTier ? Math.min(drawDist - 1, Math.round(drawDist * 0.58)) : (drawDist - 1);
+    const bgMinRoadW = isLowTier ? 5.8 : 1.5;
 
     for (let n = bgMaxN; n >= 0; n--) {
       const seg = segments[(baseIdx + n) % totalSegs];
@@ -565,16 +676,20 @@ export function renderFrame(ctx) {
 
   _foregroundItems.length = 0;
 
-  // 2. Обратный проход (от горизонта к камере): дальние объекты рисуются сразу,
-  // а всё, что ближе центра машины игрока, собирается в Z-сортируемую очередь переднего плана
+  // 2. Обратный проход 3D-объектов (от горизонта к камере)
   for (let n = drawDist - 1; n >= 0; n--) {
     const segIndex = (baseIdx + n) % totalSegs;
     const seg = segments[segIndex];
+    const hasSprites = seg.sprites.length > 0;
+    const hasCars = seg.cars.length > 0;
+    const hasRails = isCircuit && (seg.guardrailLeft || seg.guardrailRight);
+    if (!hasSprites && !hasCars && !hasRails) continue;
+
     const segCamZ = seg.p1.camera.z;
     const distRatio = Math.max(0, n - basePercent) * invDrawDist;
 
-    // 2.0 Первый слой городской застройки: объёмные 3D-дома (привязаны к дальнему торцу seg для чистого перекрытия)
-    if (isCircuit && segCamZ > MIN_SAMPLE_CAM_Z && seg.sprites.length > 0) {
+    // 2.0 Первый слой городской застройки: объёмные 3D-дома
+    if (isCircuit && hasSprites && segCamZ > MIN_SAMPLE_CAM_Z) {
       for (let i = 0; i < seg.sprites.length; i++) {
         const sp = seg.sprites[i];
         if (sp.type !== 'city_building_3d') continue;
@@ -590,7 +705,7 @@ export function renderFrame(ctx) {
     }
 
     // 2а. Отбойники сегмента
-    if (isCircuit && segCamZ > MIN_GUARDRAIL_CAM_Z && (seg.guardrailLeft || seg.guardrailRight)) {
+    if (hasRails && segCamZ > MIN_GUARDRAIL_CAM_Z) {
       const isEntirelyInFrontOfPlayer = !isDetachedGameOverCar && seg.p2.camera.z <= playerRearCamZ - 40;
       const isCrossingCameraToPlayer =
         !isDetachedGameOverCar &&
@@ -608,8 +723,8 @@ export function renderFrame(ctx) {
       }
     }
 
-    // 2б. Машины сегмента (carCamZ внутри [p1.z, p2.z), т.е. дальше точки p1.z со статическими спрайтами)
-    if (seg.cars.length > 0) {
+    // 2б. Машины сегмента
+    if (hasCars) {
       let segCars = seg.cars;
       const carCount = segCars.length;
 
@@ -656,8 +771,8 @@ export function renderFrame(ctx) {
       }
     }
 
-    // 2в. Придорожные статические объекты и арки (расположены на ближней границе сегмента p1.z)
-    if (segCamZ > MIN_SPRITE_CAM_Z && seg.sprites.length > 0) {
+    // 2в. Придорожные статические объекты и арки
+    if (hasSprites && segCamZ > MIN_SPRITE_CAM_Z) {
       const spriteScale = seg.p1.screen.scale;
       const spriteBaseX = seg.p1.screen.x;
       const spriteY = seg.p1.screen.y;
@@ -670,8 +785,9 @@ export function renderFrame(ctx) {
           const spriteX = spriteBaseX + (spriteScale * sp.offset * ROAD_WIDTH * PROJ_HALF_WIDTH);
           const isArch = sp.type === 'start_arch' || sp.type === 'checkpoint_arch';
 
-          // Тень кладём на землю сразу (под шины машин), а сам объект — в Z-очередь переднего плана
-          renderSpriteGroundShadow(ctx, sp, spriteScale, spriteX, spriteY, seg.clip);
+          if (!isLowTier) {
+            renderSpriteGroundShadow(ctx, sp, spriteScale, spriteX, spriteY, seg.clip);
+          }
 
           const item = pushForegroundItem(
             isArch ? FG_KIND_ARCH_FULL : FG_KIND_SPRITE,
@@ -694,11 +810,10 @@ export function renderFrame(ctx) {
           const spriteX = spriteBaseX + (spriteScale * sp.offset * ROAD_WIDTH * PROJ_HALF_WIDTH);
           const isArch = sp.type === 'start_arch' || sp.type === 'checkpoint_arch';
 
-          renderSprite(ctx, sp, spriteScale, spriteX, spriteY, seg.clip, distRatio, true);
+          renderSprite(ctx, sp, spriteScale, spriteX, spriteY, seg.clip, distRatio, !isLowTier);
 
           if (isArch) {
             if (segCamZ < foregroundThresholdZ + 220) {
-              // При заезде капота под арку её опоры уже позади центра машины, но верхняя балка остаётся над крышей
               const item = pushForegroundItem(
                 FG_KIND_ARCH_BEAM,
                 Math.min(segCamZ, activePlayerCenterZ - 0.5),
@@ -719,7 +834,7 @@ export function renderFrame(ctx) {
     }
   }
 
-  // 3. Добавляем автомобиль игрока в общую Z-очередь переднего плана и рисуем все ближние объекты строго от дальних к ближним
+  // 3. Очередь переднего плана от дальних к ближним
   if (!isDetachedGameOverCar) {
     const item = pushForegroundItem(FG_KIND_PLAYER_CAR, activePlayerCenterZ, 0);
     item.isParkedPlayer = false;

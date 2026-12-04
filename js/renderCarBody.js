@@ -80,6 +80,49 @@ const SWEEP_AMBER_HALO_COLORS = Object.freeze(
   Array.from({ length: SWEEP_COLOR_STEPS + 1 }, (_, i) => `rgba(255, 198, 72, ${(i * 0.010).toFixed(3)})`)
 );
 
+// Предрасчитанные таблицы единичных многоугольников для быстрых колёс и арок (заменяют save/transform/arc/restore)
+function buildUnitPolygonLut(sides) {
+  const cos = new Float32Array(sides);
+  const sin = new Float32Array(sides);
+  const step = (Math.PI * 2) / sides;
+  for (let i = 0; i < sides; i++) {
+    const ang = i * step;
+    cos[i] = Math.cos(ang);
+    sin[i] = Math.sin(ang);
+  }
+  return Object.freeze({ sides, cos, sin });
+}
+
+const WHEEL_HEX_LUT = buildUnitPolygonLut(6);
+const WHEEL_OCT_LUT = buildUnitPolygonLut(8);
+const WHEEL_DODEC_LUT = buildUnitPolygonLut(12);
+
+const ARCH_RADIUS_LOCAL = 1.18;
+
+function buildWheelArchLut(bodyClearance, wheelRFrac, segments = 9) {
+  const ySill = (bodyClearance / wheelRFrac) - 1;
+  const startAng = Math.asin(MathUtil.clamp(ySill / ARCH_RADIUS_LOCAL, -0.35, 0.72));
+  const endAng = Math.PI - startAng;
+  const count = segments + 1;
+  const x = new Float32Array(count);
+  const y = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const ang = startAng + ((endAng - startAng) * i) / segments;
+    x[i] = ARCH_RADIUS_LOCAL * Math.cos(ang);
+    y[i] = ARCH_RADIUS_LOCAL * Math.sin(ang);
+  }
+  return Object.freeze({ startAng, count, x, y });
+}
+
+const ARCH_LUT_SPORT = buildWheelArchLut(0.22, 0.215, 9);
+const ARCH_LUT_SEDAN = buildWheelArchLut(0.22, 0.210, 9);
+const ARCH_LUT_VAN   = buildWheelArchLut(0.20, 0.175, 9);
+
+function selectWheelArchLut(C) {
+  if (C.isVan) return ARCH_LUT_VAN;
+  return C.wheelRFrac < 0.213 ? ARCH_LUT_SEDAN : ARCH_LUT_SPORT;
+}
+
 // Высота запечённых градиентных LUT-текстур (заменяют ежекадровые ctx.createLinearGradient)
 const GRAD_LUT_W = 4;
 const GRAD_LUT_H = 64;
@@ -110,6 +153,43 @@ function traceQuad(ctx, x1, y1, x2, y2, x3, y3, x4, y4) {
 }
 
 /**
+ * Аналитически проецирует предрасчитанный многоугольник колеса в экранные координаты без ctx.transform() и ctx.arc()
+ */
+function traceProjectedWheelPoly(ctx, ox, oy, ux, uy, wheelR, radiusMult, lut) {
+  const ex = ux * radiusMult;
+  const ey = uy * radiusMult;
+  const er = wheelR * radiusMult;
+  const cosArr = lut.cos;
+  const sinArr = lut.sin;
+  const n = lut.sides;
+
+  ctx.moveTo(ox + ex * cosArr[0], oy + ey * cosArr[0] - er * sinArr[0]);
+  for (let i = 1; i < n; i++) {
+    const c = cosArr[i];
+    const s = sinArr[i];
+    ctx.lineTo(ox + ex * c, oy + ey * c - er * s);
+  }
+  ctx.closePath();
+}
+
+/**
+ * Аналитически проецирует вырез колёсной арки крыла в экранные координаты без ctx.transform() и ctx.arc()
+ */
+function traceProjectedArchPoly(ctx, ox, oy, ux, uy, wheelR, archLut) {
+  const xArr = archLut.x;
+  const yArr = archLut.y;
+  const n = archLut.count;
+
+  ctx.moveTo(ox + ux * xArr[0], oy + uy * xArr[0] - wheelR * yArr[0]);
+  for (let i = 1; i < n; i++) {
+    const lx = xArr[i];
+    const ly = yArr[i];
+    ctx.lineTo(ox + ux * lx, oy + uy * lx - wheelR * ly);
+  }
+  ctx.closePath();
+}
+
+/**
  * Однократно запекает градиентные текстуры стёкол, копоти капота и конуса фар в CanvasPattern
  */
 function ensureCarGradientPatterns(ctx) {
@@ -127,7 +207,6 @@ function ensureCarGradientPatterns(ctx) {
       off.height = GRAD_LUT_H;
       const g = off.getContext('2d');
       if (g) {
-        // Запас 1px сверху и снизу исключает подмешивание противоположного края при билинейной фильтрации
         const grad = g.createLinearGradient(0, 1, 0, GRAD_LUT_H - 1);
         for (let s = 0; s < stops.length; s++) {
           grad.addColorStop(stops[s][0], stops[s][1]);
@@ -152,15 +231,23 @@ function ensureCarGradientPatterns(ctx) {
 }
 
 /**
- * Привязывает запечённый вертикальный градиент-паттерн к экранному интервалу [topY..botY] без создания объектов
+ * Привязывает запечённый вертикальный градиент-паттерн к интервалу [topY..botY].
+ * На пресете Low и при сильном авто-снижении fxQualityScale возвращает плоский цвет,
+ * а на High/Ultra работает без искусственного порога высоты стекла, исключая скачок цвета вблизи.
  */
 export function getMappedGradientFill(ctx, presetKey, topY, botY, fallbackColor) {
+  const span = botY - topY;
+  const profile = getActiveRenderProfile();
+  const minSpan = profile.tier === 'medium' ? 3.5 : 1.2;
+  if (span < minSpan || profile.tier === 'low' || (state.fxQualityScale || 1.0) < 0.70) {
+    return fallbackColor;
+  }
+
   const patterns = ensureCarGradientPatterns(ctx);
   if (!patterns) return fallbackColor;
   const pat = patterns[presetKey];
   if (!pat) return fallbackColor;
 
-  const span = Math.max(1.5, botY - topY);
   const scaleY = span / (GRAD_LUT_H - 2);
   _gradMatrix.a = 1;
   _gradMatrix.b = 0;
@@ -180,7 +267,24 @@ function createPointSlot() {
   return { x: 0, y: 0, t: 0 };
 }
 
-// Переиспользуемые scratch-буферы сечений, колёс, точек кабины и фазы бегущего света (0 аллокаций в кадре)
+function createWheelMetricsSlot() {
+  return {
+    saW: 0,
+    wheelR: 0,
+    ox: 0,
+    oy: 0,
+    ix: 0,
+    iy: 0,
+    uxOut: 0,
+    uxIn: 0,
+    uy: 0,
+    effUx: 0,
+    effUxMag: 0,
+    valid: false
+  };
+}
+
+// Переиспользуемые scratch-буферы сечений, колёс обеих осей, точек кабины и фазы бегущего света (0 аллокаций в кадре)
 const _bodyLightSweep = { active: false, phase: 0, sourceType: 1, intensity: 0 };
 const _secW0 = createSectionSlot();
 const _secW1 = createSectionSlot();
@@ -188,17 +292,8 @@ const _secW2 = createSectionSlot();
 const _secTmpA = createSectionSlot();
 const _secTmpB = createSectionSlot();
 
-const _wheelMetrics = {
-  sa: _secW0,
-  wheelR: 0,
-  ox: 0,
-  oy: 0,
-  ix: 0,
-  iy: 0,
-  uxOut: 0,
-  uxIn: 0,
-  uy: 0
-};
+const _wheelTreadSlot = createWheelMetricsSlot();
+const _axleSlots = [createWheelMetricsSlot(), createWheelMetricsSlot()];
 
 const _pt1 = createPointSlot();
 const _pt2 = createPointSlot();
@@ -248,10 +343,13 @@ export function computeLowerFlankSpanPx(C, sideSign) {
 }
 
 /**
- * Расчёт 3D-геометрии колеса на оси tAxle в перспективе кузова (заполняет переиспользуемый _wheelMetrics)
+ * Расчёт 3D-геометрии колеса на оси tAxle в перспективе кузова в переданный мономорфный слот out
  */
-function computeWheelMetrics(C, sideSign, tAxle) {
-  if (tAxle < C.nearFrac) return null;
+function computeWheelMetrics(C, sideSign, tAxle, out) {
+  if (tAxle < C.nearFrac) {
+    out.valid = false;
+    return null;
+  }
 
   const sa = evalCarSection(C, tAxle, _secW0);
   const wheelR = Math.min(sa.h * 0.28, Math.max(0.5, sa.h * C.wheelRFrac));
@@ -266,16 +364,18 @@ function computeWheelMetrics(C, sideSign, tAxle) {
   const oy = sa.cy - wheelR;
   const ix = sa.cx + sideSign * sa.w * C.tireInnerFrac;
 
-  _wheelMetrics.wheelR = wheelR;
-  _wheelMetrics.ox = ox;
-  _wheelMetrics.oy = oy;
-  _wheelMetrics.ix = ix;
-  _wheelMetrics.iy = oy;
-  _wheelMetrics.uxOut = ((sFront.cx + sideSign * sFront.w * TIRE_OUTER_FRAC) - (sBack.cx + sideSign * sBack.w * TIRE_OUTER_FRAC)) * halfScale;
-  _wheelMetrics.uxIn = ((sFront.cx + sideSign * sFront.w * C.tireInnerFrac) - (sBack.cx + sideSign * sBack.w * C.tireInnerFrac)) * halfScale;
-  _wheelMetrics.uy = (sFront.cy - sBack.cy) * halfScale;
+  out.saW = sa.w;
+  out.wheelR = wheelR;
+  out.ox = ox;
+  out.oy = oy;
+  out.ix = ix;
+  out.iy = oy;
+  out.uxOut = ((sFront.cx + sideSign * sFront.w * TIRE_OUTER_FRAC) - (sBack.cx + sideSign * sBack.w * TIRE_OUTER_FRAC)) * halfScale;
+  out.uxIn = ((sFront.cx + sideSign * sFront.w * C.tireInnerFrac) - (sBack.cx + sideSign * sBack.w * C.tireInnerFrac)) * halfScale;
+  out.uy = (sFront.cy - sBack.cy) * halfScale;
+  out.valid = true;
 
-  return _wheelMetrics;
+  return out;
 }
 
 /**
@@ -286,15 +386,13 @@ export function resetPlayerBodyLightSweep() {
 }
 
 /**
- * Вычисляет фазу бегущего блика по кузову автомобиля игрока от ближайшего фонаря или арки над трассой.
- * Пропускается при отключённом enableBodyLightSweep в профиле производительности.
+ * Вычисляет фазу бегущего блика по кузову автомобиля игрока от ближайшего фонаря или арки над трассой
  */
 export function computePlayerBodyLightSweep(playerWorldZ) {
   _bodyLightSweep.active = false;
 
   if (!getActiveRenderProfile().enableBodyLightSweep) return _bodyLightSweep;
 
-  // За пределами дорожного полотна (на обочине/пляже/тротуаре) верхний свет фонарей и арок на кузов не падает
   const absPlayerX = Math.abs(state.playerX);
   if (absPlayerX >= OFF_ROAD_THRESHOLD_X) return _bodyLightSweep;
 
@@ -319,7 +417,6 @@ export function computePlayerBodyLightSweep(playerWorldZ) {
     const dz = getShortestTrackDz(playerWorldZ, seg.p1.world.z, trackLength);
     if (dz < -behindPadZ || dz > rangeZ) continue;
 
-    // Приоритет отдаём яркой арке, иначе выбираем ближайший источник света
     if (seg.lightSource > bestSourceType || (seg.lightSource === bestSourceType && dz < bestDist)) {
       bestDist = dz;
       bestSourceType = seg.lightSource;
@@ -328,12 +425,10 @@ export function computePlayerBodyLightSweep(playerWorldZ) {
 
   if (bestSourceType === 0) return _bodyLightSweep;
 
-  // Плавное затухание блика на асфальтовой обочине (1.00 .. OFF_ROAD_THRESHOLD_X)
   const roadEdgeFade = absPlayerX <= 1.0
     ? 1.0
     : MathUtil.clamp((OFF_ROAD_THRESHOLD_X - absPlayerX) / Math.max(0.01, OFF_ROAD_THRESHOLD_X - 1.0), 0, 1);
 
-  // Нормированная фаза p ∈ [0..1]: 0 — источник впереди у капота, 1 — пролетел над багажником
   const phase = MathUtil.clamp((rangeZ - bestDist) / (rangeZ + behindPadZ), 0, 1);
   const envelope = Math.sin(phase * Math.PI);
   const surfaceMult = isWetRoadActive() ? 1.0 : 0.52;
@@ -347,9 +442,6 @@ export function computePlayerBodyLightSweep(playerWorldZ) {
   return _bodyLightSweep;
 }
 
-/**
- * Возвращает предрасчитанную строку rgba цвета ядра или мягкого ореола бегущего блика по кузову
- */
 function getSweepColor(sourceType, intensity, isHalo = false) {
   const idx = MathUtil.clamp(Math.round(intensity * SWEEP_COLOR_STEPS), 1, SWEEP_COLOR_STEPS);
   if (isHalo) {
@@ -362,9 +454,6 @@ function getSweepColor(sourceType, intensity, isHalo = false) {
   return SWEEP_CYAN_COLORS[idx];
 }
 
-/**
- * Рисует мягкую двухслойную полосу бегущего блика (рассеянный ореол + узкое световое ядро) по заданной панели кузова
- */
 function drawSweepBandOnPanel(
   ctx,
   sStart,
@@ -378,7 +467,6 @@ function drawSweepBandOnPanel(
   coreColor,
   haloColor
 ) {
-  // Внешний мягкий ореол сглаживает продольные кромки полосы
   const h0 = MathUtil.clamp(localT - bandHalfWidth * 1.65, 0, 1);
   const h1 = MathUtil.clamp(localT + bandHalfWidth * 1.65, 0, 1);
   if (h1 - h0 >= 0.02) {
@@ -393,7 +481,6 @@ function drawSweepBandOnPanel(
     fillQuad(ctx, hx0 - hhw0, hy0, hx0 + hhw0, hy0, hx1 + hhw1, hy1, hx1 - hhw1, hy1, haloColor);
   }
 
-  // Внутреннее узкое световое ядро
   const a0 = MathUtil.clamp(localT - bandHalfWidth * 0.72, 0, 1);
   const a1 = MathUtil.clamp(localT + bandHalfWidth * 0.72, 0, 1);
   if (a1 - a0 < 0.015) return;
@@ -409,9 +496,6 @@ function drawSweepBandOnPanel(
   fillQuad(ctx, cx0 - hw0, cy0, cx0 + hw0, cy0, cx1 + hw1, cy1, cx1 - hw1, cy1, coreColor);
 }
 
-/**
- * Статичный хелпер отрисовки бегущего блика на одной панели (0 замыканий на кадр)
- */
 function drawSweepPanelIfActive(ctx, p, pStart, pEnd, sStart, hStart, wStartFrac, sEnd, hEnd, wEndFrac, halfW) {
   if (p < pStart || p > pEnd) return;
   const localT = MathUtil.clamp((p - pStart) / (pEnd - pStart), 0, 1);
@@ -433,10 +517,6 @@ function drawSweepPanelIfActive(ctx, p, pStart, pEnd, sStart, hStart, wStartFrac
   );
 }
 
-/**
- * Отрисовка живого бегущего блика от фонарей и арок по кузову машины игрока в аддитивном режиме 'screen'
- * с последовательным бесшовным перетеканием между панелями (капот -> лобовое -> крыша -> заднее стекло -> багажник).
- */
 export function renderPlayerBodyLightSweep(ctx, C, opts) {
   if (
     !opts.isPlayer ||
@@ -452,15 +532,10 @@ export function renderPlayerBodyLightSweep(ctx, C, opts) {
   const prevComp = ctx.globalCompositeOperation;
   if (prevComp !== 'screen') ctx.globalCompositeOperation = 'screen';
 
-  // Капот (0.00..0.28)
   drawSweepPanelIfActive(ctx, p, 0.00, 0.28, C.s1, BODY_SHOULDER, 0.42, C.sCabinFront, BODY_SHOULDER, 0.42, 0.18);
-  // Лобовое стекло (0.22..0.44)
   drawSweepPanelIfActive(ctx, p, 0.22, 0.44, C.sCabinFront, GLASS_BOT, 0.35, C.sRoofFront, GLASS_TOP, C.innerGlassRoofFrac, 0.20);
-  // Крыша (0.38..0.68)
   drawSweepPanelIfActive(ctx, p, 0.38, 0.68, C.sRoofFront, ROOF_TOP, C.roofHalfFrac * 0.94, C.sRoofRear, ROOF_TOP, C.roofHalfFrac * 0.94, 0.19);
-  // Заднее стекло (0.62..0.86)
   drawSweepPanelIfActive(ctx, p, 0.62, 0.86, C.sRoofRear, GLASS_TOP, C.innerGlassRoofFrac, C.sCabinRear, GLASS_BOT, 0.35, 0.20);
-  // Крышка багажника (0.80..1.00)
   drawSweepPanelIfActive(ctx, p, 0.80, 1.00, C.sCabinRear, BODY_SHOULDER, 0.42, C.s0, BODY_SHOULDER, 0.42, 0.22);
 
   if (prevComp !== 'screen') ctx.globalCompositeOperation = prevComp;
@@ -468,7 +543,7 @@ export function renderPlayerBodyLightSweep(ctx, C, opts) {
 
 /**
  * Отрисовка контактной тени под днищем автомобиля:
- * 5-слойная скруглённая полутень используется только на профиле High, на Low/Medium — быстрый 1-слойный полигон.
+ * 5-слойная скруглённая полутень используется только на High/Ultra, на Low/Medium — быстрый 1-слойный полигон.
  */
 export function renderCarShadow(ctx, C, isSilhouetteLod) {
   const s0 = C.s0;
@@ -486,7 +561,7 @@ export function renderCarShadow(ctx, C, isSilhouetteLod) {
   const profile = getActiveRenderProfile();
 
   if (!isSilhouetteLod && state.settings.lightStyle === 'soft' && profile.enableSoftShadows) {
-    const fullSoftMinW = profile.tier === 'ultra' ? 18 : 24;
+    const fullSoftMinW = profile.tier === 'ultra' ? 0 : 24;
     const layers = C.wNear >= fullSoftMinW ? SOFT_SHADOW_LAYERS : SOFT_SHADOW_FAR_LAYERS;
     for (let l = 0; l < layers.length; l++) {
       const layer = layers[l];
@@ -527,17 +602,18 @@ export function renderCarShadow(ctx, C, isSilhouetteLod) {
 
 /**
  * Отрисовка 3D-цилиндра протектора колеса под днищем.
- * На Low/Medium и на средней дистанции исключает дорогие save/transform/arc для скрытых боковых крышек колёс.
+ * При активном fastCarWheels (Low/Medium) полностью пропускает боковые крышки и трансформации матриц.
  */
 export function renderWheelTread(ctx, C, sideSign, tAxle) {
-  const m = computeWheelMetrics(C, sideSign, tAxle);
+  const m = computeWheelMetrics(C, sideSign, tAxle, _wheelTreadSlot);
   if (!m) return;
 
   const profile = getActiveRenderProfile();
+  const fastWheels = Boolean(profile.fastCarWheels);
   const isUltra = profile.tier === 'ultra';
   const midLodW = profile.carMidLodW !== undefined ? profile.carMidLodW : 22;
-  const capMinW = midLodW > 0 ? midLodW : 14;
-  const drawCaps = C.wNear >= capMinW;
+  const capMinW = isUltra ? 0 : (midLodW > 0 ? midLodW : 14);
+  const drawCaps = !fastWheels && C.wNear >= capMinW;
   const minCapUxIn = isUltra ? 0.65 : 0.85;
   const minCapUxOut = isUltra ? 0.65 : 0.95;
 
@@ -554,7 +630,7 @@ export function renderWheelTread(ctx, C, sideSign, tAxle) {
   const botInY = m.iy + H;
 
   const treadW = Math.abs(botOutX - botInX);
-  const minTreadW = Math.min(0.9, m.sa.w * 0.16);
+  const minTreadW = Math.min(0.9, m.saW * 0.16);
   if (treadW < minTreadW) {
     const halfPad = (minTreadW - treadW) * 0.5 * sideSign;
     botOutX += halfPad;
@@ -563,126 +639,156 @@ export function renderWheelTread(ctx, C, sideSign, tAxle) {
     topInX -= halfPad;
   }
 
-  // Внутренняя боковина колеса под днищем рисуется на High и Ultra у близких машин
   if (drawCaps && (profile.tier === 'high' || isUltra) && Math.abs(m.uxIn) > minCapUxIn) {
-    ctx.save();
-    ctx.transform(m.uxIn, m.uy, 0, -m.wheelR, m.ix, m.iy);
     ctx.fillStyle = '#07050e';
     ctx.beginPath();
-    ctx.arc(0, 0, 1, 0, Math.PI * 2);
+    traceProjectedWheelPoly(ctx, m.ix, m.iy, m.uxIn, m.uy, m.wheelR, 1.0, WHEEL_OCT_LUT);
     ctx.fill();
-    ctx.restore();
   }
 
   const treadColor = C.wNear < 26 ? '#171326' : '#0b0816';
   fillQuad(ctx, topInX, topInY, topOutX, topOutY, botOutX, botOutY, botInX, botInY, treadColor);
 
-  if (drawCaps && profile.tier !== 'low' && Math.abs(m.uxOut) > minCapUxOut) {
-    ctx.save();
-    ctx.transform(m.uxOut, m.uy, 0, -m.wheelR, m.ox, m.oy);
+  if (drawCaps && Math.abs(m.uxOut) > minCapUxOut) {
     ctx.fillStyle = '#100c1c';
     ctx.beginPath();
-    ctx.arc(0, 0, 1, 0, Math.PI * 2);
+    traceProjectedWheelPoly(ctx, m.ox, m.oy, m.uxOut, m.uy, m.wheelR, 1.0, WHEEL_OCT_LUT);
     ctx.fill();
-    ctx.restore();
   }
 }
 
 /**
- * Отрисовка перспективных колёсных арок, боковин шин и дисков на видимом борту кузова
- * с адаптивным упрощением по порогу profile.carMidLodW (при 0 на Ultra — полная детализация).
+ * Единая аналитическая отрисовка колёсных арок, шин, дисков и ступиц для всех пресетов:
+ * обе оси объединяются в пакетные вызовы fill() с 0 вызовов ctx.save / transform / arc / restore.
  */
 export function renderSideWheelsAndArches(ctx, C, opts, sideSign, flankSpanPx) {
   const profile = getActiveRenderProfile();
-  const isLowTier = profile.tier === 'low';
   const isUltra = profile.tier === 'ultra';
-  const minFlankSpan = isLowTier ? 2.4 : (profile.tier === 'medium' ? 1.1 : 0.35);
-  if (C.wNear < profile.carSilhouetteLodW || flankSpanPx <= minFlankSpan) return;
+  const fastWheels = Boolean(profile.fastCarWheels);
+  const minFlankSpan = fastWheels ? 0.75 : 0.35;
+  if ((!isUltra && C.wNear < profile.carSilhouetteLodW) || flankSpanPx <= minFlankSpan) return;
 
   const midLodW = profile.carMidLodW !== undefined ? profile.carMidLodW : 22;
-  const fullWheelDetail = opts.isPlayer || midLodW <= 0 || C.wNear >= midLodW;
+  const fullWheelDetail = opts.isPlayer || isUltra || midLodW <= 0 || C.wNear >= midLodW;
   const minEffUx = isUltra ? 0.35 : 0.45;
-
-  const archR = 1.18;
-  const ySill = (C.bodyClearance / C.wheelRFrac) - 1;
-  const startAng = Math.asin(MathUtil.clamp(ySill / archR, -0.35, 0.72));
   const maxFlankRx = flankSpanPx * 0.24;
-  const archRimColor = fullWheelDetail && !isLowTier && C.wNear > 14 ? MathUtil.shadeHex(opts.primary, 1.12) : '';
 
+  let validCount = 0;
   for (let a = 0; a < 2; a++) {
+    const slot = _axleSlots[a];
     const tAxle = a === 0 ? C.tAxleFar : C.tAxleNear;
-    const m = computeWheelMetrics(C, sideSign, tAxle);
-    if (!m) continue;
+    if (!computeWheelMetrics(C, sideSign, tAxle, slot)) continue;
 
-    const absUx = Math.abs(m.uxOut);
-    const uxSign = m.uxOut < 0 ? -1 : (m.uxOut > 0 ? 1 : (C.lateralDeltaX >= 0 ? 1 : -1));
-    const minVisibleRx = Math.min(maxFlankRx, m.wheelR * 0.38);
+    const absUx = Math.abs(slot.uxOut);
+    const uxSign = slot.uxOut < 0 ? -1 : (slot.uxOut > 0 ? 1 : (C.lateralDeltaX >= 0 ? 1 : -1));
+    const minVisibleRx = Math.min(maxFlankRx, slot.wheelR * 0.38);
     const effUxMag = Math.max(absUx, minVisibleRx);
-    if (effUxMag < minEffUx) continue;
-    const effUx = uxSign * effUxMag;
-
-    ctx.save();
-    ctx.transform(effUx, m.uy, 0, -m.wheelR, m.ox, m.oy);
-
-    if (!fullWheelDetail) {
-      // Средний LOD: только тёмная шина за 1 draw call (без арки, канта, диска и ступицы)
-      ctx.fillStyle = '#100c1c';
-      ctx.beginPath();
-      ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+    if (effUxMag < minEffUx) {
+      slot.valid = false;
       continue;
     }
-
-    ctx.fillStyle = '#05030a';
-    ctx.beginPath();
-    ctx.arc(0, 0, archR, startAng, Math.PI - startAng, false);
-    ctx.closePath();
-    ctx.fill();
-
-    const prevWheelAlpha = ctx.globalAlpha;
-
-    if (archRimColor) {
-      const archRimAlpha = MathUtil.clamp((C.wNear - 14) / 14, 0, 1) * MathUtil.clamp((effUxMag - 0.9) / 1.2, 0, 1);
-      if (archRimAlpha > 0.01) {
-        ctx.globalAlpha = prevWheelAlpha * archRimAlpha;
-        ctx.strokeStyle = archRimColor;
-        ctx.lineWidth = 0.065;
-        ctx.beginPath();
-        ctx.arc(0, 0, archR + 0.03, startAng + 0.14, Math.PI - startAng - 0.14, false);
-        ctx.stroke();
-        ctx.globalAlpha = prevWheelAlpha;
-      }
-    }
-
-    ctx.fillStyle = '#141022';
-    ctx.beginPath();
-    ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
-    ctx.fill();
-
-    const rimAlpha = MathUtil.clamp((effUxMag - 0.35) / 0.85, 0, 1) * MathUtil.clamp((m.wheelR - 0.85) / 1.35, 0, 1);
-    if (rimAlpha > 0.01) {
-      ctx.globalAlpha = prevWheelAlpha * rimAlpha;
-      ctx.fillStyle = '#9aa5b1';
-      ctx.beginPath();
-      ctx.arc(0, 0, 0.56, 0, Math.PI * 2);
-      ctx.fill();
-
-      if (!isLowTier) {
-        const hubAlpha = rimAlpha * MathUtil.clamp((effUxMag - 1.1) / 1.4, 0, 1) * MathUtil.clamp((m.wheelR - 2.2) / 2.2, 0, 1);
-        if (hubAlpha > 0.01) {
-          ctx.globalAlpha = prevWheelAlpha * hubAlpha;
-          ctx.fillStyle = '#334155';
-          ctx.beginPath();
-          ctx.arc(0, 0, 0.22, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-      ctx.globalAlpha = prevWheelAlpha;
-    }
-
-    ctx.restore();
+    slot.effUxMag = effUxMag;
+    slot.effUx = uxSign * effUxMag;
+    validCount++;
   }
+
+  if (validCount === 0) return;
+
+  // Средний LOD чужих автомобилей: обе шины за 1 общий полигональный fill()
+  if (!fullWheelDetail) {
+    const polyLut = C.wNear < 32 ? WHEEL_HEX_LUT : WHEEL_OCT_LUT;
+    ctx.fillStyle = '#100c1c';
+    ctx.beginPath();
+    for (let a = 0; a < 2; a++) {
+      const m = _axleSlots[a];
+      if (!m.valid) continue;
+      traceProjectedWheelPoly(ctx, m.ox, m.oy, m.effUx, m.uy, m.wheelR, 1.0, polyLut);
+    }
+    ctx.fill();
+    return;
+  }
+
+  const archLut = selectWheelArchLut(C);
+  const tireLut = fastWheels ? WHEEL_OCT_LUT : WHEEL_DODEC_LUT;
+  const rimLut = fastWheels ? WHEEL_HEX_LUT : WHEEL_OCT_LUT;
+
+  // Обе ниши арок за 1 вызов fill()
+  ctx.fillStyle = '#05030a';
+  ctx.beginPath();
+  for (let a = 0; a < 2; a++) {
+    const m = _axleSlots[a];
+    if (!m.valid) continue;
+    traceProjectedArchPoly(ctx, m.ox, m.oy, m.effUx, m.uy, m.wheelR, archLut);
+  }
+  ctx.fill();
+
+  const prevAlpha = ctx.globalAlpha;
+
+  // Блик кромки колёсной арки на High и Ultra
+  if (!fastWheels && C.wNear > 14) {
+    const wFade = MathUtil.clamp((C.wNear - 14) / 14, 0, 1);
+    ctx.strokeStyle = MathUtil.shadeHex(opts.primary, 1.12);
+    const xArr = archLut.x;
+    const yArr = archLut.y;
+    const endIdx = archLut.count - 2;
+    const rimScale = (ARCH_RADIUS_LOCAL + 0.03) / ARCH_RADIUS_LOCAL;
+
+    for (let a = 0; a < 2; a++) {
+      const m = _axleSlots[a];
+      if (!m.valid) continue;
+      const archRimAlpha = wFade * MathUtil.clamp((m.effUxMag - 0.9) / 1.2, 0, 1);
+      if (archRimAlpha <= 0.01) continue;
+
+      ctx.globalAlpha = prevAlpha * archRimAlpha;
+      ctx.lineWidth = MathUtil.clamp(m.wheelR * 0.068, 0.65, 1.5);
+      const rUx = m.effUx * rimScale;
+      const rUy = m.uy * rimScale;
+      const rWr = m.wheelR * rimScale;
+      ctx.beginPath();
+      ctx.moveTo(m.ox + rUx * xArr[1], m.oy + rUy * xArr[1] - rWr * yArr[1]);
+      for (let i = 2; i <= endIdx; i++) {
+        ctx.lineTo(m.ox + rUx * xArr[i], m.oy + rUy * xArr[i] - rWr * yArr[i]);
+      }
+      ctx.stroke();
+    }
+    ctx.globalAlpha = prevAlpha;
+  }
+
+  // Обе боковины шин за 1 вызов fill()
+  ctx.fillStyle = '#141022';
+  ctx.beginPath();
+  for (let a = 0; a < 2; a++) {
+    const m = _axleSlots[a];
+    if (!m.valid) continue;
+    traceProjectedWheelPoly(ctx, m.ox, m.oy, m.effUx, m.uy, m.wheelR, 1.0, tireLut);
+  }
+  ctx.fill();
+
+  // Колёсные диски и центральные ступицы
+  for (let a = 0; a < 2; a++) {
+    const m = _axleSlots[a];
+    if (!m.valid) continue;
+    const rimAlpha = MathUtil.clamp((m.effUxMag - 0.35) / 0.85, 0, 1) * MathUtil.clamp((m.wheelR - 0.85) / 1.35, 0, 1);
+    if (rimAlpha <= 0.02) continue;
+
+    ctx.globalAlpha = prevAlpha * rimAlpha;
+    ctx.fillStyle = '#9aa5b1';
+    ctx.beginPath();
+    traceProjectedWheelPoly(ctx, m.ox, m.oy, m.effUx, m.uy, m.wheelR, 0.56, rimLut);
+    ctx.fill();
+
+    if (!fastWheels) {
+      const hubAlpha = rimAlpha * MathUtil.clamp((m.effUxMag - 1.1) / 1.4, 0, 1) * MathUtil.clamp((m.wheelR - 2.2) / 2.2, 0, 1);
+      if (hubAlpha > 0.02) {
+        ctx.globalAlpha = prevAlpha * hubAlpha;
+        ctx.fillStyle = '#334155';
+        ctx.beginPath();
+        traceProjectedWheelPoly(ctx, m.ox, m.oy, m.effUx, m.uy, m.wheelR, 0.22, WHEEL_HEX_LUT);
+        ctx.fill();
+      }
+    }
+  }
+  ctx.globalAlpha = prevAlpha;
 }
 
 /**
@@ -693,9 +799,10 @@ export function renderLowerFlank(ctx, C, opts, sideSign, flankSpanPx, isSilhouet
 
   const s0 = C.s0;
   const s1 = C.s1;
+  const profile = getActiveRenderProfile();
+  const isLowTier = profile.tier === 'low';
 
   if (isSilhouetteLod) {
-    // Дальний силуэтный LOD: единая боковина без разбиения на 2 тона
     fillQuad(
       ctx,
       s0.cx + sideSign * s0.w * BODY_W_BOT, s0.cy - s0.h * C.bodyClearance,
@@ -724,50 +831,51 @@ export function renderLowerFlank(ctx, C, opts, sideSign, flankSpanPx, isSilhouet
     C.flankUpperColor
   );
 
-  const profile = getActiveRenderProfile();
+  // Боковые завороты чёрного бампера рисуются до отсечки midLodW (1 батч), исключая вспышку бампера вблизи
+  if (flankSpanPx > 0.75) {
+    const rearWrapEndT = Math.min(0.11, Math.max(0.04, C.tAxleNear - C.dtWheel * 1.04));
+    const sRearBumper = evalCarSection(C, Math.max(rearWrapEndT, C.nearFrac), _secTmpA);
+    const frontWrapStartT = Math.max(0.89, Math.min(0.96, C.tAxleFar + C.dtWheel * 1.04));
+    const sFrontBumper = evalCarSection(C, Math.max(frontWrapStartT, C.nearFrac), _secTmpB);
+    const drawRearWrap = sRearBumper.t > s0.t + 0.004;
+    const drawFrontWrap = s1.t > sFrontBumper.t + 0.004;
+
+    if (drawRearWrap || drawFrontWrap) {
+      ctx.fillStyle = '#151124';
+      ctx.beginPath();
+      if (drawRearWrap) {
+        traceQuad(
+          ctx,
+          s0.cx + sideSign * s0.w * BODY_W_BOT, s0.cy - s0.h * C.bodyClearance,
+          sRearBumper.cx + sideSign * sRearBumper.w * BODY_W_BOT, sRearBumper.cy - sRearBumper.h * C.bodyClearance,
+          sRearBumper.cx + sideSign * sRearBumper.w * BODY_W_BUMPER_TOP, sRearBumper.cy - sRearBumper.h * C.bumperTop,
+          s0.cx + sideSign * s0.w * BODY_W_BUMPER_TOP, s0.cy - s0.h * C.bumperTop
+        );
+      }
+      if (drawFrontWrap) {
+        const farBumperTop = opts.dir === -1 ? (C.bodyClearance + 0.13) : (C.bodyClearance + 0.12);
+        traceQuad(
+          ctx,
+          sFrontBumper.cx + sideSign * sFrontBumper.w * BODY_W_BOT, sFrontBumper.cy - sFrontBumper.h * C.bodyClearance,
+          s1.cx + sideSign * s1.w * BODY_W_BOT, s1.cy - s1.h * C.bodyClearance,
+          s1.cx + sideSign * s1.w * BODY_W_BUMPER_TOP, s1.cy - s1.h * farBumperTop,
+          sFrontBumper.cx + sideSign * sFrontBumper.w * BODY_W_BUMPER_TOP, sFrontBumper.cy - sFrontBumper.h * farBumperTop
+        );
+      }
+      ctx.fill();
+    }
+  }
+
   const midLodW = profile.carMidLodW !== undefined ? profile.carMidLodW : 22;
   if (!opts.isPlayer && midLodW > 0 && C.wNear < midLodW) return;
 
-  if (profile.tier !== 'low' && C.wNear >= 14) {
+  if (!isLowTier && C.wNear >= 14) {
     ctx.strokeStyle = MathUtil.shadeHex(opts.secondary, 1.18);
     ctx.lineWidth = MathUtil.clamp(C.wNear * 0.009, 0.9, 3.5);
     ctx.beginPath();
     ctx.moveTo(s0.cx + sideSign * s0.w * BODY_W_BOT, s0.cy - s0.h * C.bodyClearance);
     ctx.lineTo(s1.cx + sideSign * s1.w * BODY_W_BOT, s1.cy - s1.h * C.bodyClearance);
     ctx.stroke();
-  }
-
-  // Пакетная отрисовка боковых торцов переднего и заднего бамперов за 1 draw call
-  const rearWrapEndT = Math.min(0.11, Math.max(0.04, C.tAxleNear - C.dtWheel * 1.04));
-  const sRearBumper = evalCarSection(C, Math.max(rearWrapEndT, C.nearFrac), _secTmpA);
-  const frontWrapStartT = Math.max(0.89, Math.min(0.96, C.tAxleFar + C.dtWheel * 1.04));
-  const sFrontBumper = evalCarSection(C, Math.max(frontWrapStartT, C.nearFrac), _secTmpB);
-  const drawRearWrap = sRearBumper.t > s0.t + 0.004;
-  const drawFrontWrap = s1.t > sFrontBumper.t + 0.004;
-
-  if (drawRearWrap || drawFrontWrap) {
-    ctx.fillStyle = '#151124';
-    ctx.beginPath();
-    if (drawRearWrap) {
-      traceQuad(
-        ctx,
-        s0.cx + sideSign * s0.w * BODY_W_BOT, s0.cy - s0.h * C.bodyClearance,
-        sRearBumper.cx + sideSign * sRearBumper.w * BODY_W_BOT, sRearBumper.cy - sRearBumper.h * C.bodyClearance,
-        sRearBumper.cx + sideSign * sRearBumper.w * BODY_W_BUMPER_TOP, sRearBumper.cy - sRearBumper.h * C.bumperTop,
-        s0.cx + sideSign * s0.w * BODY_W_BUMPER_TOP, s0.cy - s0.h * C.bumperTop
-      );
-    }
-    if (drawFrontWrap) {
-      const farBumperTop = opts.dir === -1 ? (C.bodyClearance + 0.13) : (C.bodyClearance + 0.12);
-      traceQuad(
-        ctx,
-        sFrontBumper.cx + sideSign * sFrontBumper.w * BODY_W_BOT, sFrontBumper.cy - sFrontBumper.h * C.bodyClearance,
-        s1.cx + sideSign * s1.w * BODY_W_BOT, s1.cy - s1.h * C.bodyClearance,
-        s1.cx + sideSign * s1.w * BODY_W_BUMPER_TOP, s1.cy - s1.h * farBumperTop,
-        sFrontBumper.cx + sideSign * sFrontBumper.w * BODY_W_BUMPER_TOP, sFrontBumper.cy - sFrontBumper.h * farBumperTop
-      );
-    }
-    ctx.fill();
   }
 
   if (opts.isPlayer && C.wNear >= 24 && C.flankVisibility > 0.14) {
@@ -794,7 +902,7 @@ export function renderLowerFlank(ctx, C, opts, sideSign, flankSpanPx, isSilhouet
     }
   }
 
-  if (profile.tier !== 'low' || opts.isPlayer) {
+  if (!isLowTier || opts.isPlayer) {
     ctx.strokeStyle = MathUtil.shadeHex(opts.primary, 1.15);
     ctx.lineWidth = MathUtil.clamp(C.wNear * 0.011, 1.0, 4.0);
     ctx.beginPath();
@@ -805,7 +913,7 @@ export function renderLowerFlank(ctx, C, opts, sideSign, flankSpanPx, isSilhouet
 }
 
 /**
- * Отрисовка боковины кабины и бокового остекления через запечённые LUT-паттерны (0 вызовов createLinearGradient)
+ * Отрисовка боковины кабины и бокового остекления
  */
 export function renderCabinFlankAndWindow(ctx, C, opts, sideSign, isSilhouetteLod) {
   if (C.nearFrac >= C.tCF) return;
@@ -845,10 +953,11 @@ export function renderCabinFlankAndWindow(ctx, C, opts, sideSign, isSilhouetteLo
 
   const profile = getActiveRenderProfile();
   const isLowTier = profile.tier === 'low';
+  const isUltra = profile.tier === 'ultra';
   const midLodW = profile.carMidLodW !== undefined ? profile.carMidLodW : 22;
-  const sideGradMinW = midLodW > 0 ? midLodW : 22;
-  const sideDetailMinW = midLodW > 0 ? midLodW : 14;
-  const useDetailedGlass = opts.isPlayer || (!isLowTier && C.wNear >= sideGradMinW);
+  const sideGradMinW = isUltra ? 0 : (midLodW > 0 ? midLodW : 22);
+  const sideDetailMinW = isUltra ? 4 : (midLodW > 0 ? midLodW : 14);
+  const useDetailedGlass = !isLowTier && (opts.isPlayer || isUltra || C.wNear >= sideGradMinW);
 
   const fallbackSideColor = opts.dir === -1 ? '#1b4965' : '#162647';
   const sideGlassFill = useDetailedGlass
@@ -866,12 +975,20 @@ export function renderCabinFlankAndWindow(ctx, C, opts, sideSign, isSilhouetteLo
   if (!opts.isPlayer && C.wNear < sideDetailMinW) return;
 
   if (!isLowTier || opts.isPlayer) {
-    evalCabinPoint(C, sideSign, uBot, MathUtil.lerp(vRear, vFront, 0.24), _pt1);
-    evalCabinPoint(C, sideSign, uBot, MathUtil.lerp(vRear, vFront, 0.44), _pt2);
-    evalCabinPoint(C, sideSign, uTop, MathUtil.lerp(vRear, vFront, 0.55), _pt3);
-    evalCabinPoint(C, sideSign, uTop, MathUtil.lerp(vRear, vFront, 0.35), _pt4);
-    if (_pt2.t > _pt1.t + 0.008 && _pt3.t > _pt4.t + 0.008) {
-      fillQuad(ctx, _pt1.x, _pt1.y, _pt2.x, _pt2.y, _pt3.x, _pt3.y, _pt4.x, _pt4.y, 'rgba(210, 244, 255, 0.36)');
+    const sideGlareFade = opts.isPlayer
+      ? 1
+      : MathUtil.clamp((C.wNear - sideDetailMinW) / (isUltra ? 5 : 9), 0, 1);
+    if (sideGlareFade > 0.02) {
+      evalCabinPoint(C, sideSign, uBot, MathUtil.lerp(vRear, vFront, 0.24), _pt1);
+      evalCabinPoint(C, sideSign, uBot, MathUtil.lerp(vRear, vFront, 0.44), _pt2);
+      evalCabinPoint(C, sideSign, uTop, MathUtil.lerp(vRear, vFront, 0.55), _pt3);
+      evalCabinPoint(C, sideSign, uTop, MathUtil.lerp(vRear, vFront, 0.35), _pt4);
+      if (_pt2.t > _pt1.t + 0.008 && _pt3.t > _pt4.t + 0.008) {
+        const prevAlpha = ctx.globalAlpha;
+        if (sideGlareFade < 0.999) ctx.globalAlpha = prevAlpha * sideGlareFade;
+        fillQuad(ctx, _pt1.x, _pt1.y, _pt2.x, _pt2.y, _pt3.x, _pt3.y, _pt4.x, _pt4.y, 'rgba(210, 244, 255, 0.36)');
+        ctx.globalAlpha = prevAlpha;
+      }
     }
   }
 
@@ -899,7 +1016,70 @@ export function renderCabinFlankAndWindow(ctx, C, opts, sideSign, isSilhouetteLo
 }
 
 /**
+ * Точное аналитическое отсечение луча трещины заднего стекла по трапеции окна без трафаретного ctx.clip()
+ */
+function traceClippedGlassCrackRay(
+  ctx,
+  impactX,
+  impactY,
+  rawEndX,
+  rawEndY,
+  botLeftX,
+  botRightX,
+  glassBotY,
+  topLeftX,
+  topRightX,
+  glassTopY
+) {
+  const minY = Math.min(glassTopY, glassBotY) + 0.8;
+  const maxY = Math.max(glassTopY, glassBotY) - 0.8;
+  if (maxY <= minY) return;
+
+  let tx = rawEndX;
+  let ty = rawEndY;
+
+  if (ty < minY && ty < impactY - 1e-3) {
+    const sY = (minY - impactY) / (ty - impactY);
+    tx = impactX + (tx - impactX) * sY;
+    ty = minY;
+  } else if (ty > maxY && ty > impactY + 1e-3) {
+    const sY = (maxY - impactY) / (ty - impactY);
+    tx = impactX + (tx - impactX) * sY;
+    ty = maxY;
+  }
+
+  const spanY = glassTopY - glassBotY;
+  const vImp = Math.abs(spanY) > 1e-3 ? (impactY - glassBotY) / spanY : 0.42;
+  const vEnd = Math.abs(spanY) > 1e-3 ? (ty - glassBotY) / spanY : 0.42;
+
+  const leftAtImp = MathUtil.lerp(botLeftX, topLeftX, vImp) + 0.8;
+  const rightAtImp = MathUtil.lerp(botRightX, topRightX, vImp) - 0.8;
+  const leftAtEnd = MathUtil.lerp(botLeftX, topLeftX, vEnd) + 0.8;
+  const rightAtEnd = MathUtil.lerp(botRightX, topRightX, vEnd) - 0.8;
+
+  if (tx < leftAtEnd && impactX > leftAtImp) {
+    const denom = (impactX - leftAtImp) + (leftAtEnd - tx);
+    if (denom > 1e-4) {
+      const sX = (impactX - leftAtImp) / denom;
+      tx = impactX + (tx - impactX) * sX;
+      ty = impactY + (ty - impactY) * sX;
+    }
+  } else if (tx > rightAtEnd && impactX < rightAtImp) {
+    const denom = (rightAtImp - impactX) + (tx - rightAtEnd);
+    if (denom > 1e-4) {
+      const sX = (rightAtImp - impactX) / denom;
+      tx = impactX + (tx - impactX) * sX;
+      ty = impactY + (ty - impactY) * sX;
+    }
+  }
+
+  ctx.moveTo(impactX, impactY);
+  ctx.lineTo(tx, ty);
+}
+
+/**
  * Отрисовка ближнего (заднего для попутных / лобового для встречных) стекла и ближней палубы
+ * с аналитическим отсечением трещин без непрямоугольного ctx.clip().
  */
 export function renderNearGlassAndDeck(ctx, C, opts, isSilhouetteLod) {
   const s0 = C.s0;
@@ -907,9 +1087,10 @@ export function renderNearGlassAndDeck(ctx, C, opts, isSilhouetteLod) {
   const sRR = C.sRoofRear;
   const profile = getActiveRenderProfile();
   const isLowTier = profile.tier === 'low';
+  const isUltra = profile.tier === 'ultra';
   const midLodW = profile.carMidLodW !== undefined ? profile.carMidLodW : 22;
-  const nearGradMinW = midLodW > 0 ? midLodW : 22;
-  const nearGlareMinW = midLodW > 0 ? midLodW : 18;
+  const nearGradMinW = isUltra ? 0 : (midLodW > 0 ? midLodW : 22);
+  const nearGlareMinW = isUltra ? 4.5 : (midLodW > 0 ? midLodW : 18);
 
   if (C.nearFrac < C.tRR) {
     fillQuad(
@@ -923,9 +1104,13 @@ export function renderNearGlassAndDeck(ctx, C, opts, isSilhouetteLod) {
 
     const glassBotY = sCR.cy - sCR.h * GLASS_BOT;
     const glassTopY = sRR.cy - sRR.h * GLASS_TOP;
+    const botLeftX = sCR.cx - sCR.w * 0.375;
+    const botRightX = sCR.cx + sCR.w * 0.375;
+    const topLeftX = sRR.cx - sRR.w * C.innerGlassRoofFrac;
+    const topRightX = sRR.cx + sRR.w * C.innerGlassRoofFrac;
 
     const fallbackNearColor = opts.dir === -1 ? '#0077b6' : '#1d4e89';
-    const useGlassGradient = !isSilhouetteLod && (opts.isPlayer || (!isLowTier && C.wNear >= nearGradMinW));
+    const useGlassGradient = !isLowTier && (isUltra || !isSilhouetteLod) && (opts.isPlayer || isUltra || C.wNear >= nearGradMinW);
     const nearGlassFill = useGlassGradient
       ? getMappedGradientFill(
           ctx,
@@ -938,25 +1123,34 @@ export function renderNearGlassAndDeck(ctx, C, opts, isSilhouetteLod) {
 
     fillQuad(
       ctx,
-      sCR.cx - sCR.w * 0.375, glassBotY,
-      sCR.cx + sCR.w * 0.375, glassBotY,
-      sRR.cx + sRR.w * C.innerGlassRoofFrac, glassTopY,
-      sRR.cx - sRR.w * C.innerGlassRoofFrac, glassTopY,
+      botLeftX, glassBotY,
+      botRightX, glassBotY,
+      topRightX, glassTopY,
+      topLeftX, glassTopY,
       nearGlassFill
     );
 
-    if (!isSilhouetteLod && (opts.isPlayer || (!isLowTier && C.wNear >= nearGlareMinW))) {
-      const glShift = MathUtil.clamp(opts.yaw * 0.35, -0.14, 0.14);
-      fillQuad(
-        ctx,
-        sCR.cx + sCR.w * (-0.11 + glShift), sCR.cy - sCR.h * (GLASS_BOT + 0.015),
-        sCR.cx + sCR.w * (0.07 + glShift), sCR.cy - sCR.h * (GLASS_BOT + 0.015),
-        sRR.cx + sRR.w * (0.03 + glShift), sRR.cy - sRR.h * (GLASS_TOP - 0.015),
-        sRR.cx + sRR.w * (-0.09 + glShift), sRR.cy - sRR.h * (GLASS_TOP - 0.015),
-        opts.dir === -1 ? 'rgba(255, 255, 255, 0.42)' : 'rgba(255, 224, 178, 0.34)'
-      );
+    if ((isUltra || !isSilhouetteLod) && (opts.isPlayer || (!isLowTier && C.wNear >= nearGlareMinW))) {
+      const glareFade = opts.isPlayer
+        ? 1
+        : MathUtil.clamp((C.wNear - nearGlareMinW) / (isUltra ? 5.5 : 10), 0, 1);
+      if (glareFade > 0.02) {
+        const glShift = MathUtil.clamp(opts.yaw * 0.35, -0.14, 0.14);
+        const prevAlpha = ctx.globalAlpha;
+        if (glareFade < 0.999) ctx.globalAlpha = prevAlpha * glareFade;
+        fillQuad(
+          ctx,
+          sCR.cx + sCR.w * (-0.11 + glShift), sCR.cy - sCR.h * (GLASS_BOT + 0.015),
+          sCR.cx + sCR.w * (0.07 + glShift), sCR.cy - sCR.h * (GLASS_BOT + 0.015),
+          sRR.cx + sRR.w * (0.03 + glShift), sRR.cy - sRR.h * (GLASS_TOP - 0.015),
+          sRR.cx + sRR.w * (-0.09 + glShift), sRR.cy - sRR.h * (GLASS_TOP - 0.015),
+          opts.dir === -1 ? 'rgba(255, 255, 255, 0.42)' : 'rgba(255, 224, 178, 0.34)'
+        );
+        ctx.globalAlpha = prevAlpha;
+      }
     }
 
+    // Трещины заднего стекла при повреждениях без трафаретной маски ctx.clip()
     if (opts.isPlayer && opts.visualDamageLevel >= 1 && C.wNear > 22) {
       const crackLeft = opts.spoilerDamageSide !== 0
         ? opts.spoilerDamageSide < 0
@@ -964,26 +1158,27 @@ export function renderNearGlassAndDeck(ctx, C, opts, isSilhouetteLod) {
       const impactX = crackLeft ? (sCR.cx - sCR.w * 0.18) : (sCR.cx + sCR.w * 0.18);
       const impactY = MathUtil.lerp(glassBotY, glassTopY, 0.42);
 
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(sCR.cx - sCR.w * 0.375, glassBotY);
-      ctx.lineTo(sCR.cx + sCR.w * 0.375, glassBotY);
-      ctx.lineTo(sRR.cx + sRR.w * C.innerGlassRoofFrac, glassTopY);
-      ctx.lineTo(sRR.cx - sRR.w * C.innerGlassRoofFrac, glassTopY);
-      ctx.closePath();
-      ctx.clip();
-
       ctx.strokeStyle = 'rgba(220, 245, 255, 0.78)';
       ctx.lineWidth = 1.25;
       ctx.beginPath();
       const rayCount = Math.min(REAR_GLASS_CRACK_RAYS.length, 2 + opts.visualDamageLevel);
       for (let r = 0; r < rayCount; r++) {
         const ray = REAR_GLASS_CRACK_RAYS[r];
-        ctx.moveTo(impactX, impactY);
-        ctx.lineTo(impactX + ray[0] * sCR.w, impactY + ray[1] * sCR.h);
+        traceClippedGlassCrackRay(
+          ctx,
+          impactX,
+          impactY,
+          impactX + ray[0] * sCR.w,
+          impactY + ray[1] * sCR.h,
+          botLeftX,
+          botRightX,
+          glassBotY,
+          topLeftX,
+          topRightX,
+          glassTopY
+        );
       }
       ctx.stroke();
-      ctx.restore();
     }
   }
 

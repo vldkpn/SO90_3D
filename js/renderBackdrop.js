@@ -30,11 +30,13 @@ const SUN_RADIUS = 88;
 const SUN_SPRITE_HALF = Math.ceil(SUN_RADIUS * 2.15);
 const SUN_SPRITE_SIZE = SUN_SPRITE_HALF * 2;
 const SKY_LUT_H = 256;
+const OCEAN_GLOW_W = 256;
+const OCEAN_GLOW_H = 128;
 
 // Шаг 3D-гребней волн на ровном океане (кратен 2 * SEGMENT_LENGTH для бесшовного цикла на стыке круга)
 const OCEAN_WAVE_STEP_Z = SEGMENT_LENGTH * 2;
 
-// 4 фазовых сдвига для пакетного мерцания звёзд (4 смены globalAlpha вместо 65 за кадр)
+// 4 фазовых сдвига для пакетного мерцания звёзд (2..4 смены globalAlpha вместо 65 за кадр)
 const STAR_PHASE_OFFSETS = Object.freeze([0.0, 1.5708, 3.1416, 4.7124]);
 
 // Предрасчитанный цвет дальнего мыса (#15082e с наложенной дымкой rgba(26, 9, 52, 0.68) за 1 draw call)
@@ -51,12 +53,11 @@ const OCEAN_RIPPLE_LUT = Object.freeze(
   Array.from({ length: 12 }, (_, i) => `rgba(56, 214, 255, ${(i * 0.022).toFixed(3)})`)
 );
 
-// Offscreen-кэши слоёв неба, панорам горизонта и плоского ночного океана
+// Offscreen-кэши слоёв неба, объединённой панорамы шоссе (горы + далёкий город) и плоского океана
 let skyLutCanvas = null;
 let nightSkyLutCanvas = null;
 let sunSpriteCanvas = null;
-let mountainTileCanvas = null;
-let highwayCityCanvas = null;
+let highwayPanoramaCanvas = null;
 let circuitSkylineFarCanvas = null;
 let circuitSkylineNearCanvas = null;
 let oceanLutCanvas = null;
@@ -69,16 +70,126 @@ let cachedSeaTrackLen = 0;
 let cachedSeaLevelY = -140;
 
 /**
+ * Отрисовка далёкого мегаполиса шоссе на переданный контекст панорамы (запекается 1 раз поверх скал,
+ * исключая отдельный полноширинный проход альфа-композитинга города на каждом кадре)
+ */
+function bakeHighwayCityOntoPanorama(pctx, offsetY) {
+  const c = document.createElement('canvas');
+  c.width = HIGHWAY_CITY_W;
+  c.height = HIGHWAY_CITY_H;
+  const cctx = c.getContext('2d');
+  if (!cctx) return;
+
+  const baseY = HIGHWAY_CITY_H;
+
+  const cityGlow = cctx.createLinearGradient(0, baseY - 60, 0, baseY);
+  cityGlow.addColorStop(0.00, 'rgba(255, 42, 133, 0)');
+  cityGlow.addColorStop(0.55, 'rgba(255, 58, 152, 0.28)');
+  cityGlow.addColorStop(1.00, 'rgba(0, 230, 255, 0.26)');
+  cctx.fillStyle = cityGlow;
+  cctx.fillRect(0, baseY - 60, HIGHWAY_CITY_W, 60);
+
+  let bx = 0;
+  let bIdx = 0;
+  while (bx < HIGHWAY_CITY_W) {
+    const rawW = 10 + ((bIdx * 5 + 3) % 7);
+    const drawW = Math.min(rawW, HIGHWAY_CITY_W - bx);
+    const wave =
+      Math.sin((bx / HIGHWAY_CITY_W) * Math.PI * 6) * 10 +
+      Math.cos((bx / HIGHWAY_CITY_W) * Math.PI * 10) * 6;
+    const h = Math.round(MathUtil.clamp(32 + wave + ((bIdx * 13) % 17), 18, 56));
+    const by = baseY - h;
+
+    cctx.fillStyle = '#220d52';
+    cctx.fillRect(bx, by, drawW, h);
+
+    cctx.fillStyle = bIdx % 2 === 0 ? 'rgba(255, 72, 165, 0.36)' : 'rgba(0, 240, 255, 0.32)';
+    cctx.fillRect(bx, by, drawW, 1);
+
+    cctx.fillStyle = bIdx % 2 === 0 ? 'rgba(255, 198, 42, 0.40)' : 'rgba(128, 244, 255, 0.38)';
+    for (let wy = by + 3; wy < baseY - 12; wy += 4) {
+      for (let wx = bx + 2; wx < bx + drawW - 2; wx += 3) {
+        if ((wx + wy + bIdx) % 3 === 0) {
+          cctx.fillRect(wx, wy, 1.4, 1.5);
+        }
+      }
+    }
+
+    bx += drawW + (bIdx % 3 === 0 ? 1 : 0);
+    bIdx++;
+  }
+
+  let fx = 0;
+  let fIdx = 0;
+  while (fx < HIGHWAY_CITY_W) {
+    const rawW = 8 + ((fIdx * 3 + 2) % 7);
+    const drawW = Math.min(rawW, HIGHWAY_CITY_W - fx);
+    const wave =
+      Math.sin((fx / HIGHWAY_CITY_W) * Math.PI * 8 + 0.8) * 11 +
+      Math.cos((fx / HIGHWAY_CITY_W) * Math.PI * 14) * 5;
+    const h = Math.round(MathUtil.clamp(28 + wave + ((fIdx * 11) % 16), 15, 53));
+    const by = baseY - h;
+
+    cctx.fillStyle = '#11062e';
+    cctx.fillRect(fx, by, drawW, h);
+
+    const trimRoll = fIdx % 3;
+    cctx.fillStyle = trimRoll === 0
+      ? 'rgba(0, 245, 255, 0.86)'
+      : (trimRoll === 1 ? 'rgba(255, 62, 154, 0.86)' : 'rgba(255, 206, 48, 0.82)');
+    cctx.fillRect(fx, by, drawW, 1.3);
+
+    if (h >= 38 && drawW >= 9 && fIdx % 3 !== 2) {
+      const spireH = 5 + (fIdx % 6);
+      const sx = fx + drawW * 0.5;
+      cctx.fillStyle = '#3b1d78';
+      cctx.fillRect(sx - 0.5, by - spireH, 1, spireH);
+      cctx.fillStyle = fIdx % 2 === 0 ? '#ff3b9a' : '#00f5ff';
+      cctx.fillRect(sx - 1.1, by - spireH - 1.1, 2.2, 2.2);
+    }
+
+    const winColor = trimRoll === 0
+      ? 'rgba(64, 246, 255, 0.88)'
+      : (trimRoll === 1 ? 'rgba(255, 212, 64, 0.86)' : 'rgba(255, 118, 196, 0.84)');
+    const altColor = trimRoll === 0
+      ? 'rgba(255, 232, 148, 0.84)'
+      : 'rgba(130, 248, 255, 0.84)';
+
+    let row = 0;
+    for (let wy = by + 3; wy < baseY - 3; wy += 3.5, row++) {
+      let col = 0;
+      for (let wx = fx + 1.5; wx <= fx + drawW - 2.8; wx += 2.8, col++) {
+        const seed = (row * 5 + col * 3 + fIdx * 7) % 7;
+        if (seed !== 0 && seed !== 4) {
+          cctx.fillStyle = seed === 6 ? altColor : winColor;
+          cctx.fillRect(wx, wy, 1.5, 1.8);
+        }
+      }
+    }
+
+    fx += drawW + (fIdx % 4 === 0 ? 1 : 0);
+    fIdx++;
+  }
+
+  const baseMist = cctx.createLinearGradient(0, baseY - 10, 0, baseY);
+  baseMist.addColorStop(0.0, 'rgba(26, 9, 52, 0)');
+  baseMist.addColorStop(1.0, 'rgba(26, 9, 52, 0.36)');
+  cctx.fillStyle = baseMist;
+  cctx.fillRect(0, baseY - 10, HIGHWAY_CITY_W, 10);
+
+  pctx.drawImage(c, 0, offsetY);
+}
+
+/**
  * Однократная генерация offscreen-текстур закатного и ночного неба, ретро-солнца со сквозными прорезями,
- * горных хребтов, далёкого города на шоссе, кругового ночного мегаполиса и ровного океана.
+ * объединённой панорамы гор и города на шоссе, кругового ночного мегаполиса и ровного океана.
  */
 function ensureBackdropCaches() {
   if (
     skyLutCanvas &&
     nightSkyLutCanvas &&
     sunSpriteCanvas &&
-    mountainTileCanvas &&
-    highwayCityCanvas &&
+    highwayPanoramaCanvas &&
     circuitSkylineFarCanvas &&
     circuitSkylineNearCanvas &&
     oceanLutCanvas &&
@@ -168,7 +279,6 @@ function ensureBackdropCaches() {
           dctx.fillStyle = sunGrad;
           dctx.fillRect(dcx - sunR, dcy - sunR, sunR * 2, sunR * 2);
 
-          // Прозрачные сквозные прорези вместо глухих фиолетовых полос
           dctx.globalCompositeOperation = 'destination-out';
           dctx.fillStyle = '#000000';
           for (let stripe = 0; stripe < 6; stripe++) {
@@ -184,8 +294,9 @@ function ensureBackdropCaches() {
       sunSpriteCanvas = sunC;
     }
 
-    // 3. Двухплановые асимметричные горные хребты (640 × 112 px, бесшовный тайл)
-    if (!mountainTileCanvas) {
+    // 3+4. Единая предзапечённая панорама горных хребтов + далёкого мегаполиса (640 × 112 px, бесшовный тайл):
+    // объединяет оба синхронных слоя горизонта в 1 текстуру, сокращая число drawImage и overdraw вдвое
+    if (!highwayPanoramaCanvas) {
       const mc = document.createElement('canvas');
       mc.width = MOUNTAIN_TILE_W;
       mc.height = MOUNTAIN_TILE_H;
@@ -269,115 +380,11 @@ function ensureBackdropCaches() {
           else mctx.lineTo(frontRidge[i][0], baseY - frontRidge[i][1]);
         }
         mctx.stroke();
+
+        // Впекаем панораму прибрежного города поверх подножия гор (сдвиг 43px соответствует cityTopY - mountainTopY)
+        bakeHighwayCityOntoPanorama(mctx, MOUNTAIN_TILE_H - HIGHWAY_CITY_H - 1);
       }
-      mountainTileCanvas = mc;
-    }
-
-    // 4. Бесшовная плотная панорама далёкого мегаполиса на весь горизонт (640 × 68 px, в такт со скалами)
-    if (!highwayCityCanvas) {
-      const cc = document.createElement('canvas');
-      cc.width = HIGHWAY_CITY_W;
-      cc.height = HIGHWAY_CITY_H;
-      const cctx = cc.getContext('2d');
-      if (cctx) {
-        const baseY = HIGHWAY_CITY_H;
-
-        const cityGlow = cctx.createLinearGradient(0, baseY - 60, 0, baseY);
-        cityGlow.addColorStop(0.00, 'rgba(255, 42, 133, 0)');
-        cityGlow.addColorStop(0.55, 'rgba(255, 58, 152, 0.28)');
-        cityGlow.addColorStop(1.00, 'rgba(0, 230, 255, 0.26)');
-        cctx.fillStyle = cityGlow;
-        cctx.fillRect(0, baseY - 60, HIGHWAY_CITY_W, 60);
-
-        let bx = 0;
-        let bIdx = 0;
-        while (bx < HIGHWAY_CITY_W) {
-          const rawW = 10 + ((bIdx * 5 + 3) % 7);
-          const drawW = Math.min(rawW, HIGHWAY_CITY_W - bx);
-          const wave =
-            Math.sin((bx / HIGHWAY_CITY_W) * Math.PI * 6) * 10 +
-            Math.cos((bx / HIGHWAY_CITY_W) * Math.PI * 10) * 6;
-          const h = Math.round(MathUtil.clamp(32 + wave + ((bIdx * 13) % 17), 18, 56));
-          const by = baseY - h;
-
-          cctx.fillStyle = '#220d52';
-          cctx.fillRect(bx, by, drawW, h);
-
-          cctx.fillStyle = bIdx % 2 === 0 ? 'rgba(255, 72, 165, 0.36)' : 'rgba(0, 240, 255, 0.32)';
-          cctx.fillRect(bx, by, drawW, 1);
-
-          cctx.fillStyle = bIdx % 2 === 0 ? 'rgba(255, 198, 42, 0.40)' : 'rgba(128, 244, 255, 0.38)';
-          for (let wy = by + 3; wy < baseY - 12; wy += 4) {
-            for (let wx = bx + 2; wx < bx + drawW - 2; wx += 3) {
-              if ((wx + wy + bIdx) % 3 === 0) {
-                cctx.fillRect(wx, wy, 1.4, 1.5);
-              }
-            }
-          }
-
-          bx += drawW + (bIdx % 3 === 0 ? 1 : 0);
-          bIdx++;
-        }
-
-        let fx = 0;
-        let fIdx = 0;
-        while (fx < HIGHWAY_CITY_W) {
-          const rawW = 8 + ((fIdx * 3 + 2) % 7);
-          const drawW = Math.min(rawW, HIGHWAY_CITY_W - fx);
-          const wave =
-            Math.sin((fx / HIGHWAY_CITY_W) * Math.PI * 8 + 0.8) * 11 +
-            Math.cos((fx / HIGHWAY_CITY_W) * Math.PI * 14) * 5;
-          const h = Math.round(MathUtil.clamp(28 + wave + ((fIdx * 11) % 16), 15, 53));
-          const by = baseY - h;
-
-          cctx.fillStyle = '#11062e';
-          cctx.fillRect(fx, by, drawW, h);
-
-          const trimRoll = fIdx % 3;
-          cctx.fillStyle = trimRoll === 0
-            ? 'rgba(0, 245, 255, 0.86)'
-            : (trimRoll === 1 ? 'rgba(255, 62, 154, 0.86)' : 'rgba(255, 206, 48, 0.82)');
-          cctx.fillRect(fx, by, drawW, 1.3);
-
-          if (h >= 38 && drawW >= 9 && fIdx % 3 !== 2) {
-            const spireH = 5 + (fIdx % 6);
-            const sx = fx + drawW * 0.5;
-            cctx.fillStyle = '#3b1d78';
-            cctx.fillRect(sx - 0.5, by - spireH, 1, spireH);
-            cctx.fillStyle = fIdx % 2 === 0 ? '#ff3b9a' : '#00f5ff';
-            cctx.fillRect(sx - 1.1, by - spireH - 1.1, 2.2, 2.2);
-          }
-
-          const winColor = trimRoll === 0
-            ? 'rgba(64, 246, 255, 0.88)'
-            : (trimRoll === 1 ? 'rgba(255, 212, 64, 0.86)' : 'rgba(255, 118, 196, 0.84)');
-          const altColor = trimRoll === 0
-            ? 'rgba(255, 232, 148, 0.84)'
-            : 'rgba(130, 248, 255, 0.84)';
-
-          let row = 0;
-          for (let wy = by + 3; wy < baseY - 3; wy += 3.5, row++) {
-            let col = 0;
-            for (let wx = fx + 1.5; wx <= fx + drawW - 2.8; wx += 2.8, col++) {
-              const seed = (row * 5 + col * 3 + fIdx * 7) % 7;
-              if (seed !== 0 && seed !== 4) {
-                cctx.fillStyle = seed === 6 ? altColor : winColor;
-                cctx.fillRect(wx, wy, 1.5, 1.8);
-              }
-            }
-          }
-
-          fx += drawW + (fIdx % 4 === 0 ? 1 : 0);
-          fIdx++;
-        }
-
-        const baseMist = cctx.createLinearGradient(0, baseY - 10, 0, baseY);
-        baseMist.addColorStop(0.0, 'rgba(26, 9, 52, 0)');
-        baseMist.addColorStop(1.0, 'rgba(26, 9, 52, 0.36)');
-        cctx.fillStyle = baseMist;
-        cctx.fillRect(0, baseY - 10, HIGHWAY_CITY_W, 10);
-      }
-      highwayCityCanvas = cc;
+      highwayPanoramaCanvas = mc;
     }
 
     // 5. Гладкий вертикальный градиент плоского ночного океана (от линии горизонта вниз)
@@ -419,13 +426,13 @@ function ensureBackdropCaches() {
     // 6. Запечённый перспективный конус розово-золотого солнечного отсвета на плоской воде (256 × 128 px)
     if (!oceanSunGlowCanvas) {
       const gc = document.createElement('canvas');
-      gc.width = 256;
-      gc.height = 128;
+      gc.width = OCEAN_GLOW_W;
+      gc.height = OCEAN_GLOW_H;
       const gctx = gc.getContext('2d');
       if (gctx) {
-        const cx = 128;
-        for (let y = 0; y < 128; y++) {
-          const t = y / 127;
+        const cx = OCEAN_GLOW_W * 0.5;
+        for (let y = 0; y < OCEAN_GLOW_H; y++) {
+          const t = y / (OCEAN_GLOW_H - 1);
           const halfPink = MathUtil.lerp(42, 126, Math.pow(t, 0.72));
           const halfGold = MathUtil.lerp(20, 82, Math.pow(t, 0.78));
           const fadeY = (t < 0.04 ? t / 0.04 : 1) * (1 - t * 0.34);
@@ -452,7 +459,7 @@ function ensureBackdropCaches() {
       oceanSunGlowCanvas = gc;
     }
 
-    // 7. Дальний круговой горизонт мегаполиса для ночного кольцевого режима (640 × 112 px, бесшовный тайл)
+    // 7. Дальний круговой горизонт мегаполиса для ночного кольцевого режима (640 × 112 px)
     if (!circuitSkylineFarCanvas) {
       const fc = document.createElement('canvas');
       fc.width = CIRCUIT_SKYLINE_W;
@@ -551,8 +558,7 @@ function ensureBackdropCaches() {
     skyLutCanvas = null;
     nightSkyLutCanvas = null;
     sunSpriteCanvas = null;
-    mountainTileCanvas = null;
-    highwayCityCanvas = null;
+    highwayPanoramaCanvas = null;
     circuitSkylineFarCanvas = null;
     circuitSkylineNearCanvas = null;
     oceanLutCanvas = null;
@@ -611,7 +617,7 @@ function resolveCameraWorldY(passedCameraWorldY) {
 }
 
 /**
- * Отрисовка одной 3D-перспективной линии волн на идеально ровной плоскости океана
+ * Отрисовка одной 3D-перспективной линии волн строго в пределах видимого окна воды [leftEdge .. rightEdge] × [horizonY .. visBottom]
  */
 function drawFlatOceanWaveRow(
   ctx,
@@ -619,16 +625,18 @@ function drawFlatOceanWaveRow(
   camZ,
   camAboveSea,
   horizonY,
+  visBottom,
+  leftEdge,
+  rightEdge,
   sunX,
   waveTime,
   oceanSpanH,
-  logicalWidth,
   isLowTier
 ) {
   const halfH = LOGICAL_HEIGHT * 0.5;
   const scale = state.activeCameraDepth / camZ;
   const wy = horizonY + scale * camAboveSea * halfH;
-  if (wy <= horizonY + 1.2 || wy > LOGICAL_HEIGHT + 34) return;
+  if (wy <= horizonY + 1.2 || wy > visBottom) return;
 
   const dy = wy - horizonY;
   const yFrac = MathUtil.clamp(dy / Math.max(1, oceanSpanH), 0, 1);
@@ -637,15 +645,14 @@ function drawFlatOceanWaveRow(
   if (farFade <= 0.04) return;
 
   const glintH = MathUtil.clamp(0.85 + yFrac * 3.6, 0.85, 4.2);
-  const rowRightLimit = logicalWidth + 48;
 
   const hash1 = Math.sin(waveId * 1.73 + waveTime * 2.5);
   const hash2 = Math.cos(waveId * 2.89 - waveTime * 1.8);
 
-  // Золото-кремовый искрящийся блик на гребне волны под солнцем
+  // Золото-кремовый искрящийся блик на гребне волны под солнцем (ограничен правой границей видимой воды)
   const goldHalf = MathUtil.lerp(280, 74, depthT);
-  const goldL = Math.max(-48, sunX - goldHalf);
-  const goldR = Math.min(rowRightLimit, sunX + goldHalf);
+  const goldL = Math.max(leftEdge, sunX - goldHalf);
+  const goldR = Math.min(rightEdge, sunX + goldHalf);
   if (goldR > goldL + 3 && hash1 > -0.32) {
     const spanW = goldR - goldL;
     const glintW = Math.max(2.5, Math.min(spanW * 0.72, MathUtil.lerp(72, 14, depthT) * (0.28 + 0.34 * (0.5 + 0.5 * hash2))));
@@ -660,13 +667,13 @@ function drawFlatOceanWaveRow(
     }
   }
 
-  // На профиле Low оставляем только главные золотые блики, экономя ~65% вызовов волн
+  // На профиле Low оставляем только главные золотые блики
   if (isLowTier) return;
 
   // Вторичный розовый закатный блик чуть шире оси солнца
   const pinkHalf = MathUtil.lerp(420, 128, depthT);
-  const pinkL = Math.max(-48, sunX - pinkHalf);
-  const pinkR = Math.min(rowRightLimit, sunX + pinkHalf);
+  const pinkL = Math.max(leftEdge, sunX - pinkHalf);
+  const pinkR = Math.min(rightEdge, sunX + pinkHalf);
   if (pinkR > pinkL + 6 && hash2 > -0.22) {
     const spanW = pinkR - pinkL;
     const glintW = Math.max(2.5, Math.min(spanW * 0.54, MathUtil.lerp(88, 18, depthT) * (0.26 + 0.30 * Math.abs(hash1))));
@@ -682,97 +689,147 @@ function drawFlatOceanWaveRow(
 
   // Деликатная ночная циановая рябь на тёмной воде левее солнечной дорожки
   if ((waveId & 1) === 0 && yFrac > 0.08) {
-    const ripSpan = Math.max(0, Math.min(rowRightLimit - 14, pinkL + 70) + 48);
+    const ripRightLimit = Math.min(rightEdge - 6, pinkL + 70);
+    const ripSpan = Math.max(0, ripRightLimit - leftEdge);
     if (ripSpan > 36) {
       const rWave = 0.5 + 0.5 * Math.sin(waveId * 2.13 - waveTime * 1.6);
       const rW = MathUtil.lerp(72, 16, depthT);
-      const rx = -48 + ripSpan * (0.10 + 0.78 * rWave);
-      const ripIdx = MathUtil.clamp(Math.round(9 * yFrac * farFade), 1, 11);
-      ctx.fillStyle = OCEAN_RIPPLE_LUT[ripIdx];
-      ctx.fillRect(rx, wy, Math.min(rW, rowRightLimit - rx - 4), Math.max(0.85, glintH * 0.65));
+      const rx = leftEdge + ripSpan * (0.10 + 0.78 * rWave);
+      const drawW = Math.min(rW, rightEdge - rx - 2);
+      if (drawW > 1.5) {
+        const ripIdx = MathUtil.clamp(Math.round(9 * yFrac * farFade), 1, 11);
+        ctx.fillStyle = OCEAN_RIPPLE_LUT[ripIdx];
+        ctx.fillRect(rx, wy, drawW, Math.max(0.85, glintH * 0.65));
+      }
     }
   }
 }
 
 /**
- * Отрисовка идеально плоского ночного океана от линии горизонта вниз.
- * Плотность 3D-волн масштабируется через profile.oceanWaveMult под возможности GPU.
+ * Отрисовка плоского ночного океана строго в пределах видимого прямоугольника [leftEdge .. rightEdge] × [horizonY .. visBottom].
+ * Исключает холостую заливку воды, солнечного ореола и волн под той частью экрана, которую перекрывают пляж и дорога.
  */
-function renderFlatOcean(ctx, horizonY, cameraWorldY, profile, marginX) {
+function renderFlatOcean(ctx, horizonY, cameraWorldY, profile, marginX, oceanMaxX, oceanMaxY) {
   const LOGICAL_WIDTH = state.logicalWidth;
   const isLowTier = profile.tier === 'low';
   const oceanBottom = LOGICAL_HEIGHT + (profile.enableCameraRoll ? 84 : 24);
   const oceanSpanH = Math.max(24, oceanBottom - horizonY);
+
+  const leftEdge = -marginX;
+  const rightEdge = Number.isFinite(oceanMaxX)
+    ? Math.min(LOGICAL_WIDTH + marginX, oceanMaxX)
+    : (LOGICAL_WIDTH + marginX);
+  // При активном вращении камеры (High/Ultra) сохраняем нижний запас углов, на Low/Medium отсекаем по точной границе суши
+  const visBottom = (marginX === 0 && Number.isFinite(oceanMaxY))
+    ? Math.min(oceanBottom, oceanMaxY)
+    : oceanBottom;
+
+  const visW = rightEdge - leftEdge;
+  const visH = visBottom - horizonY;
+  if (visW <= 0.5 || visH <= 0.5) return;
+
+  const vRatio = MathUtil.clamp(visH / oceanSpanH, 0.01, 1.0);
   const seaLevelY = getTrackSeaLevelY();
   const camAboveSea = Math.max(CAMERA_HEIGHT * 0.7, cameraWorldY - seaLevelY);
 
-  // 1. Гладкий ночной градиент водной глади до самого горизонта
+  // 1. Ночной градиент воды с пропорциональной выборкой по высоте (без сжатия оттенков при отсечении низа)
   if (oceanLutCanvas) {
-    ctx.drawImage(oceanLutCanvas, -marginX, horizonY, LOGICAL_WIDTH + marginX * 2, oceanSpanH);
+    if (vRatio < 0.999) {
+      const srcH = Math.max(1, vRatio * SKY_LUT_H);
+      ctx.drawImage(oceanLutCanvas, 0, 0, 2, srcH, leftEdge, horizonY, visW, visH);
+    } else {
+      ctx.drawImage(oceanLutCanvas, leftEdge, horizonY, visW, oceanSpanH);
+    }
   } else {
     ctx.fillStyle = '#070d2e';
-    ctx.fillRect(-marginX, horizonY, LOGICAL_WIDTH + marginX * 2, oceanSpanH);
+    ctx.fillRect(leftEdge, horizonY, visW, visH);
   }
 
-  // 2. Плавный перспективный конус розово-золотого отсвета солнца на ровной воде (только если попадает в экран)
+  // 2. Перспективный конус солнечного отсвета с аппаратной подрезкой строго по видимому окну воды (0 овердроу под дорогой)
   const sunX = getSunX();
-  if (oceanSunGlowCanvas) {
+  const drawSunGlow = oceanSunGlowCanvas && (!isLowTier || (state.fxQualityScale || 1.0) >= 0.65);
+  if (drawSunGlow) {
     const glowW = Math.max(680, LOGICAL_WIDTH * 0.92);
     const glowLeft = sunX - glowW * 0.5;
-    if (glowLeft + glowW > -marginX && glowLeft < LOGICAL_WIDTH + marginX) {
-      ctx.drawImage(oceanSunGlowCanvas, glowLeft, horizonY, glowW, oceanSpanH);
+    const drawL = Math.max(leftEdge, glowLeft);
+    const drawR = Math.min(rightEdge, glowLeft + glowW);
+    const drawW = drawR - drawL;
+
+    if (drawW > 1.0) {
+      if (drawW < glowW - 0.5 || vRatio < 0.999) {
+        const srcX = ((drawL - glowLeft) / glowW) * OCEAN_GLOW_W;
+        const srcW = Math.max(1, (drawW / glowW) * OCEAN_GLOW_W);
+        const srcH = Math.max(1, vRatio * OCEAN_GLOW_H);
+        ctx.drawImage(oceanSunGlowCanvas, srcX, 0, srcW, srcH, drawL, horizonY, drawW, visH);
+      } else {
+        ctx.drawImage(oceanSunGlowCanvas, glowLeft, horizonY, glowW, oceanSpanH);
+      }
     }
   }
 
-  // 3. Живые 3D-перспективные блики волн, непрерывно бегущие по мировому Z (3 пояса дальности)
+  // 3. На профиле Low пропускаем весь цикл волн за O(1), если золотая дорожка солнца находится правее видимой воды
+  if (isLowTier && (sunX - 280 >= rightEdge || sunX + 280 <= leftEdge)) {
+    return;
+  }
+
+  // Перспективные ряды бликов волн начинаются строго от видимой нижней кромки воды visBottom (а не от низа экрана)
   const trackLength = state.trackLength;
   const totalWaves = trackLength > 0 ? Math.max(1, Math.round(trackLength / OCEAN_WAVE_STEP_Z)) : 1000;
   const halfH = LOGICAL_HEIGHT * 0.5;
-  const bottomDy = Math.max(20, (LOGICAL_HEIGHT + 34) - horizonY);
+  const bottomDy = Math.max(6, visH);
   const minCamZ = Math.max(120, (state.activeCameraDepth * camAboveSea * halfH) / bottomDy);
   const waveTime = state.animClockMs * 0.0022;
   const waveMult = profile.oceanWaveMult || 1.0;
 
   const firstNearIdx = Math.floor((state.position + minCamZ) / OCEAN_WAVE_STEP_Z);
   const nearStep = isLowTier ? 2 : 1;
-  const nearCount = Math.max(8, Math.round(34 * waveMult / nearStep));
+  const nearCount = Math.max(4, Math.round(34 * waveMult / nearStep));
 
   for (let k = 0; k < nearCount; k++) {
     const rawIdx = firstNearIdx + k * nearStep;
     const camZ = rawIdx * OCEAN_WAVE_STEP_Z - state.position;
     if (camZ < 80) continue;
     const waveId = ((rawIdx % totalWaves) + totalWaves) % totalWaves;
-    drawFlatOceanWaveRow(ctx, waveId, camZ, camAboveSea, horizonY, sunX, waveTime, oceanSpanH, LOGICAL_WIDTH, isLowTier);
+    drawFlatOceanWaveRow(
+      ctx, waveId, camZ, camAboveSea, horizonY, visBottom, leftEdge, rightEdge, sunX, waveTime, oceanSpanH, isLowTier
+    );
   }
 
   const midStartIdx = Math.ceil((firstNearIdx + nearCount * nearStep) / 3) * 3;
-  const midCount = Math.max(4, Math.round(16 * waveMult));
+  const midCount = Math.max(3, Math.round(16 * waveMult));
   for (let k = 0; k < midCount; k++) {
     const rawIdx = midStartIdx + k * 3;
     const camZ = rawIdx * OCEAN_WAVE_STEP_Z - state.position;
     const waveId = ((rawIdx % totalWaves) + totalWaves) % totalWaves;
-    drawFlatOceanWaveRow(ctx, waveId, camZ, camAboveSea, horizonY, sunX, waveTime, oceanSpanH, LOGICAL_WIDTH, isLowTier);
+    drawFlatOceanWaveRow(
+      ctx, waveId, camZ, camAboveSea, horizonY, visBottom, leftEdge, rightEdge, sunX, waveTime, oceanSpanH, isLowTier
+    );
   }
 
   if (!isLowTier) {
     const farStartIdx = Math.ceil((midStartIdx + midCount * 3) / 9) * 9;
-    const farCount = Math.max(4, Math.round(10 * waveMult));
+    const farCount = Math.max(3, Math.round(10 * waveMult));
     for (let k = 0; k < farCount; k++) {
       const rawIdx = farStartIdx + k * 9;
       const camZ = rawIdx * OCEAN_WAVE_STEP_Z - state.position;
       const waveId = ((rawIdx % totalWaves) + totalWaves) % totalWaves;
-      drawFlatOceanWaveRow(ctx, waveId, camZ, camAboveSea, horizonY, sunX, waveTime, oceanSpanH, LOGICAL_WIDTH, false);
+      drawFlatOceanWaveRow(
+        ctx, waveId, camZ, camAboveSea, horizonY, visBottom, leftEdge, rightEdge, sunX, waveTime, oceanSpanH, false
+      );
     }
   }
 
-  // 4. Мягкая сумеречная дымка у линии горизонта океана (пропускается на Low для экономии прохода)
+  // 4. Мягкая сумеречная дымка у линии горизонта океана (только по видимой ширине воды)
   if (!isLowTier && oceanHorizonMistCanvas) {
-    ctx.drawImage(oceanHorizonMistCanvas, -marginX, horizonY, LOGICAL_WIDTH + marginX * 2, 22);
+    const mistH = Math.min(22, visH);
+    if (mistH > 1) {
+      ctx.drawImage(oceanHorizonMistCanvas, leftEdge, horizonY, visW, mistH);
+    }
   }
 }
 
 /**
- * Пакетная отрисовка мерцающих звёзд: 2..4 смены globalAlpha и 2..4 fill() вместо 65 раздельных вызовов.
+ * Пакетная отрисовка мерцающих звёзд без деления по модулю в цикле.
  */
 function renderStarsBatched(ctx, logicalWidth, horizonY, isCircuit, isLowTier) {
   const stars = state.stars;
@@ -788,15 +845,17 @@ function renderStarsBatched(ctx, logicalWidth, horizonY, isCircuit, isLowTier) {
   ctx.fillStyle = isCircuit ? '#e8f4ff' : '#ffffff';
 
   if (isLowTier) {
-    // На профиле Low рисуем звёзды за 2 пакетных прохода без ежезвёздного расчёта sin()
+    // На профиле Low прореживаем звёзды вдвое (шаг 4 в 2 фазах = 33 звезды за 2 вызова fill)
     const baseA = isCircuit ? 0.58 : 0.50;
     const ampA = isCircuit ? 0.36 : 0.42;
     for (let b = 0; b < 2; b++) {
       ctx.globalAlpha = prevAlpha * (baseA + ampA * Math.sin(now + STAR_PHASE_OFFSETS[b * 2]));
       ctx.beginPath();
-      for (let i = b; i < starCount; i += 2) {
+      for (let i = b * 2; i < starCount; i += 4) {
         const s = stars[i];
-        const sx = -SUN_HORIZON_MARGIN_PX + (((s.x - skyShift) % 1) + 1) % 1 * starSpanX;
+        let frac = s.x - skyShift;
+        frac -= Math.floor(frac);
+        const sx = -SUN_HORIZON_MARGIN_PX + frac * starSpanX;
         if (sx < -4 || sx > logicalWidth + 4) continue;
         const sy = s.y * starSpanY;
         if (sy > horizonY - 2) continue;
@@ -806,7 +865,6 @@ function renderStarsBatched(ctx, logicalWidth, horizonY, isCircuit, isLowTier) {
       ctx.fill();
     }
   } else {
-    // 4 фазовые группы сохраняют живое асинхронное мерцание неба при 16× меньшем числе смен состояния
     const baseA = isCircuit ? 0.55 : 0.45;
     const ampA = isCircuit ? 0.45 : 0.55;
     for (let b = 0; b < 4; b++) {
@@ -814,7 +872,9 @@ function renderStarsBatched(ctx, logicalWidth, horizonY, isCircuit, isLowTier) {
       ctx.beginPath();
       for (let i = b; i < starCount; i += 4) {
         const s = stars[i];
-        const sx = -SUN_HORIZON_MARGIN_PX + (((s.x - skyShift) % 1) + 1) % 1 * starSpanX;
+        let frac = s.x - skyShift;
+        frac -= Math.floor(frac);
+        const sx = -SUN_HORIZON_MARGIN_PX + frac * starSpanX;
         if (sx < -4 || sx > logicalWidth + 4) continue;
         const sy = s.y * starSpanY;
         if (sy > horizonY - 2) continue;
@@ -829,10 +889,10 @@ function renderStarsBatched(ctx, logicalWidth, horizonY, isCircuit, isLowTier) {
 }
 
 /**
- * Отрисовка неба, мерцающих звёзд, закатного солнца + гор + города + океана (на шоссе)
- * или глубокой звёздной ночи с круговой панорамой мегаполиса (в кольцевом режиме).
+ * Отрисовка неба, мерцающих звёзд, закатного солнца + единой панорамы гор/города + усечённого по береговой кромке океана
+ * (на шоссе) или глубокой звёздной ночи с круговой панорамой мегаполиса (в кольцевом режиме).
  */
-export function renderBackground(ctx, cameraWorldY = null) {
+export function renderBackground(ctx, cameraWorldY = null, oceanMaxX = Infinity, oceanMaxY = Infinity) {
   ensureBackdropCaches();
 
   const LOGICAL_WIDTH = state.logicalWidth;
@@ -856,13 +916,15 @@ export function renderBackground(ctx, cameraWorldY = null) {
   // Кольцевой режим: чистое ночное звёздное небо и круговая панорама ночного мегаполиса
   if (isCircuit) {
     if (!isLowTier && circuitSkylineFarCanvas) {
-      const farShift = (((state.hillOffset * CIRCUIT_SKYLINE_W) % CIRCUIT_SKYLINE_W) + CIRCUIT_SKYLINE_W) % CIRCUIT_SKYLINE_W;
+      let farShift = (state.hillOffset * CIRCUIT_SKYLINE_W) % CIRCUIT_SKYLINE_W;
+      if (farShift < 0) farShift += CIRCUIT_SKYLINE_W;
       const farTopY = horizonY - CIRCUIT_SKYLINE_FAR_H + 4;
       drawTiledLayer(ctx, circuitSkylineFarCanvas, CIRCUIT_SKYLINE_W, farShift, farTopY, LOGICAL_WIDTH, marginX);
     }
 
     if (circuitSkylineNearCanvas) {
-      const nearShift = (((state.cityOffset * CIRCUIT_SKYLINE_W) % CIRCUIT_SKYLINE_W) + CIRCUIT_SKYLINE_W) % CIRCUIT_SKYLINE_W;
+      let nearShift = (state.cityOffset * CIRCUIT_SKYLINE_W) % CIRCUIT_SKYLINE_W;
+      if (nearShift < 0) nearShift += CIRCUIT_SKYLINE_W;
       const nearTopY = horizonY - CIRCUIT_SKYLINE_NEAR_H + 4;
       drawTiledLayer(ctx, circuitSkylineNearCanvas, CIRCUIT_SKYLINE_W, nearShift, nearTopY, LOGICAL_WIDTH, marginX);
     }
@@ -872,31 +934,25 @@ export function renderBackground(ctx, cameraWorldY = null) {
     return;
   }
 
-  // Шоссейные режимы: закатное солнце (только если попадает в экран), прибрежные горы, далёкий город и ровный океан
+  // Шоссейные режимы: закатное солнце, объединённая панорама гор+города за 1 проход и отсечённый по берегу океан
   const sunX = getSunX();
   const sunY = horizonY - 26;
   if (sunSpriteCanvas && sunX + SUN_SPRITE_HALF > -marginX && sunX - SUN_SPRITE_HALF < LOGICAL_WIDTH + marginX) {
     ctx.drawImage(sunSpriteCanvas, sunX - SUN_SPRITE_HALF, sunY - SUN_SPRITE_HALF);
   }
 
-  const mShift = (((state.hillOffset * MOUNTAIN_TILE_W) % MOUNTAIN_TILE_W) + MOUNTAIN_TILE_W) % MOUNTAIN_TILE_W;
-  if (mountainTileCanvas) {
-    const mountainTopY = horizonY - MOUNTAIN_TILE_H + 4;
-    drawTiledLayer(ctx, mountainTileCanvas, MOUNTAIN_TILE_W, mShift, mountainTopY, LOGICAL_WIDTH, marginX);
+  if (highwayPanoramaCanvas) {
+    let mShift = (state.hillOffset * MOUNTAIN_TILE_W) % MOUNTAIN_TILE_W;
+    if (mShift < 0) mShift += MOUNTAIN_TILE_W;
+    const panoramaTopY = horizonY - MOUNTAIN_TILE_H + 4;
+    drawTiledLayer(ctx, highwayPanoramaCanvas, MOUNTAIN_TILE_W, mShift, panoramaTopY, LOGICAL_WIDTH, marginX);
   }
 
-  if (highwayCityCanvas) {
-    const cityTopY = horizonY - HIGHWAY_CITY_H + 3;
-    drawTiledLayer(ctx, highwayCityCanvas, HIGHWAY_CITY_W, mShift, cityTopY, LOGICAL_WIDTH, marginX);
-  }
-
-  // Идеально ровный плоский океан под горизонтом (не деформируется на холмах трассы)
-  renderFlatOcean(ctx, horizonY, resolveCameraWorldY(cameraWorldY), profile, marginX);
+  renderFlatOcean(ctx, horizonY, resolveCameraWorldY(cameraWorldY), profile, marginX, oceanMaxX, oceanMaxY);
 }
 
 /**
  * Бесшовное смыкание дальней береговой линии и суши от границы activeDrawDistance до линии горизонта horizonY.
- * Выполняется за один fillQuad с предрасчитанным цветом дымки.
  */
 export function renderHorizonCoastClosure(ctx, farSeg) {
   if (state.gameMode === 'circuit' || !farSeg || farSeg.projectedFrame !== state.frameCounter) return;
@@ -923,7 +979,6 @@ export function renderHorizonCoastClosure(ctx, farSeg) {
   const shoreX2 = x2 - w2 * (OCEAN_SHORE_NORM + slopeOut2);
   const rightEdge = LOGICAL_WIDTH + 48;
 
-  // Умеренное сведение дальнего мыса к линии горизонта без вылета клина в открытый океан на крутых дугах
   const dxSeg = MathUtil.clamp((x2 - farSeg.p1.screen.x) * 6, -90, 90);
   const horizonShoreX = MathUtil.clamp(shoreX2 + dxSeg, -48, rightEdge);
 

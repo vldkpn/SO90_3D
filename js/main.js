@@ -21,6 +21,8 @@ import {
   resetRunState,
   resetPlayerScreenAnchors,
   resetFxQualityScaler,
+  applyQualityPresetDefaults,
+  clearParticles,
   syncRenderProfile,
   getActiveRenderProfile,
   showBanner,
@@ -51,7 +53,6 @@ const canvas = document.getElementById('gameCanvas');
 const ctx = canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d');
 
 const wrapper = document.getElementById('game-wrapper');
-// На сенсорных экранах и на профиле Low отключаем полноэкранный сканлайн-слой .crt-overlay, экономя проход композитора
 const crtOverlay = wrapper ? wrapper.querySelector('.crt-overlay') : null;
 const topBar = document.getElementById('top-bar');
 const startScreen = document.getElementById('start-screen');
@@ -69,6 +70,20 @@ const desktopMuteLabel = desktopMuteBtn ? desktopMuteBtn.querySelector('.btn-lab
 const startSubtitle = document.getElementById('start-subtitle');
 const devSettingsToggle = document.getElementById('dev-settings-toggle');
 const devSettingsContent = document.getElementById('dev-settings-content');
+
+// Однократный кэш групп переключателей меню и настроек (исключает повторные вызовы querySelectorAll)
+const pillGroups = {
+  trackMode: document.querySelectorAll('#track-mode-group .mode-pill'),
+  difficulty: document.querySelectorAll('#difficulty-group .mode-pill'),
+  lang: document.querySelectorAll('#settings-lang-group .mode-pill'),
+  quality: document.querySelectorAll('#settings-quality-group .mode-pill'),
+  particles: document.querySelectorAll('#settings-particles-group .mode-pill'),
+  light: document.querySelectorAll('#settings-light-group .mode-pill'),
+  surface: document.querySelectorAll('#settings-surface-group .mode-pill'),
+  sound: document.querySelectorAll('#settings-sound-group .mode-pill'),
+  fps: document.querySelectorAll('#settings-fps-group .mode-pill'),
+  autoScale: document.querySelectorAll('#settings-autoscale-group .mode-pill')
+};
 
 // Кэшированные ссылки на узлы экрана завершения заезда (без повторного поиска в DOM)
 const gameoverEls = {
@@ -99,6 +114,9 @@ const DIR_KEYS = Object.freeze({
 
 const INPUT_DIRECTIONS = Object.freeze(['up', 'down', 'left', 'right']);
 
+// Минимальный интервал кадра (~30 FPS) для фонового демо под оверлеями меню на мобильных и слабых девайсах
+const DEMO_THROTTLE_INTERVAL_MS = 31.5;
+
 // Раздельные буферы ввода исключают сброс зажатых клавиш клавиатуры при касании экрана, смене экрана или паузе
 const kbInput = { up: false, down: false, left: false, right: false };
 const pointerInput = { up: false, down: false, left: false, right: false };
@@ -113,24 +131,37 @@ const touchButtonMap = [
 ];
 
 let lastTimestamp = performance.now();
-// Сглаженный шаг симуляции устраняет микрорывки движения от джиттера таймстемпов requestAnimationFrame
 let smoothedDt = 1 / 60;
 let fpsFrameCount = 0;
 let fpsSampleStart = lastTimestamp;
-// Флаг однократной отрисовки сцены на паузе (экономит CPU/GPU без потери кадра при ресайзе)
+// Флаг однократной отрисовки сцены на паузе или под открытым окном настроек
 let needsPausedRedraw = false;
-// Флаг устаревания геометрии тач-кнопок (обновляем getBoundingClientRect только после реального изменения раскладки)
 let touchRectsDirty = true;
 let resizeRafId = 0;
 
 /**
- * Синхронизирует фактическое разрешение бэкбуфера канваса с state.renderScale
- * и отключает полноэкранный CRT-оверлей на сенсорных устройствах и на профиле Low.
+ * Возвращает стартовое число машин трафика согласно активному профилю производительности
+ */
+function getInitialTrafficCount() {
+  const profile = getActiveRenderProfile();
+  return profile.initialTrafficCount || INITIAL_TRAFFIC_COUNT;
+}
+
+/**
+ * Синхронизирует фактическое разрешение бэкбуфера канваса с state.renderScale,
+ * переключает облегчённый CSS-композитинг body.low-quality и скрывает сканлайны на слабых/тач-устройствах.
  */
 function applyCanvasBufferSize() {
+  const profile = getActiveRenderProfile();
+  const isLow = profile.tier === 'low';
   const scale = state.renderScale || 1.0;
   const targetW = Math.max(240, Math.round(state.logicalWidth * scale));
   const targetH = Math.max(135, Math.round(LOGICAL_HEIGHT * scale));
+
+  if (document.body) {
+    document.body.classList.toggle('low-quality', isLow);
+  }
+
   if (canvas.width !== targetW || canvas.height !== targetH) {
     canvas.width = targetW;
     canvas.height = targetH;
@@ -139,14 +170,13 @@ function applyCanvasBufferSize() {
   }
 
   if (crtOverlay) {
-    const hideCrt = state.cachedIsTouch || getActiveRenderProfile().tier === 'low';
+    const hideCrt = state.cachedIsTouch || isLow;
     crtOverlay.style.display = hideCrt ? 'none' : '';
   }
 }
 
 /**
- * Сбрасывает таймеры кадра, фильтр dt и счётчики гистерезиса авто-скейлера при выходе из паузы или старте заезда,
- * чтобы время сборки трассы не вызывало скачок первого кадра или ложное снижение качества графики.
+ * Сбрасывает таймеры кадра, фильтр dt и счётчики гистерезиса авто-скейлера при выходе из паузы/настроек или старте заезда
  */
 function resetLoopTiming(now = performance.now()) {
   lastTimestamp = now;
@@ -158,11 +188,11 @@ function resetLoopTiming(now = performance.now()) {
 }
 
 /**
- * Автоматический микро-скейлер детализации эффектов по фактическому FPS для профилей Low / Medium / High.
- * При активном пресете Ultra (profile.disableAutoScale === true) полностью отключается.
+ * Автоматический микро-скейлер детализации эффектов по фактическому FPS во время активного заезда.
+ * Отключается на пресете Ultra и при выключенном тумблере autoScaleEnabled в «Тестовых настройках».
  */
 function updateFxQualityScaler(sampleSec, measuredFps) {
-  // Не меняем детализацию на профиле Ultra, при фоновой паузе или при лаге переключения вкладки
+  if (state.gameState !== STATE.PLAYING || state.isPaused) return;
   if (getActiveRenderProfile().disableAutoScale) return;
   if (sampleSec <= 0 || sampleSec > 1.2 || document.hidden) return;
 
@@ -178,10 +208,9 @@ function updateFxQualityScaler(sampleSec, measuredFps) {
 
     if (state.lowFpsDuration >= holdSec) {
       if (state.fxQualityScale > minQuality) {
-        state.fxQualityScale = Math.max(minQuality, Math.round((state.fxQualityScale - 0.15) * 100) / 100);
+        state.fxQualityScale = Math.max(minQuality, Math.round((state.fxQualityScale - 0.16) * 100) / 100);
         profileDirty = true;
       }
-      // Оставляем частичный прогресс таймера, чтобы при сохранении просадки следующий шаг сработал быстрее
       state.lowFpsDuration = holdSec * 0.45;
     }
   } else if (measuredFps >= highThreshold) {
@@ -189,7 +218,7 @@ function updateFxQualityScaler(sampleSec, measuredFps) {
 
     if (state.fxQualityScale < 1.0) {
       state.highFpsDuration += sampleSec;
-      if (state.highFpsDuration >= holdSec * 1.6) {
+      if (state.highFpsDuration >= holdSec * 1.8) {
         state.fxQualityScale = Math.min(1.0, Math.round((state.fxQualityScale + 0.10) * 100) / 100);
         state.highFpsDuration = 0;
         profileDirty = true;
@@ -198,29 +227,22 @@ function updateFxQualityScaler(sampleSec, measuredFps) {
       state.highFpsDuration = 0;
     }
   } else {
-    // Зона гистерезиса (46..56 FPS): мягко сбрасываем таймеры, исключая «качели» качества
     state.lowFpsDuration = Math.max(0, state.lowFpsDuration - sampleSec * 0.6);
     state.highFpsDuration = Math.max(0, state.highFpsDuration - sampleSec * 0.6);
   }
 
   if (profileDirty) {
     const scaleChanged = syncRenderProfile();
-    if (scaleChanged || crtOverlay) {
+    if (scaleChanged) {
       applyCanvasBufferSize();
     }
   }
 }
 
-/**
- * Помечает координаты сенсорных кнопок требующими пересчёта (при скролле/сдвиге мобильного viewport)
- */
 function markTouchRectsDirty() {
   touchRectsDirty = true;
 }
 
-/**
- * Кэширование экранных прямоугольников тач-педалей (вызывается только при изменении размеров/раскладки)
- */
 function refreshTouchButtonRects() {
   for (let i = 0; i < touchButtonMap.length; i++) {
     const item = touchButtonMap[i];
@@ -230,7 +252,8 @@ function refreshTouchButtonRects() {
 }
 
 /**
- * Гарантирует актуальность прямоугольников тач-кнопок без принудительного reflow на каждом касании
+ * Гарантирует актуальные экранные координаты сенсорных педалей/руля,
+ * пересчитывая их, если панель только что стала видимой и имела нулевую ширину.
  */
 function ensureTouchButtonRects() {
   if (touchRectsDirty) {
@@ -248,7 +271,6 @@ function ensureTouchButtonRects() {
 
 /**
  * Объединяет состояние клавиатуры, мыши и мультитача в единый state.input.
- * Трогает DOM-классы кнопок только при фактическом изменении состояния нажатия.
  */
 function syncCombinedInput() {
   const allowActiveInput = state.gameState === STATE.PLAYING && !state.isPaused;
@@ -264,10 +286,6 @@ function syncCombinedInput() {
   }
 }
 
-/**
- * Сброс активного ввода. При переходах между экранами сохраняет физически зажатые клавиши kbInput,
- * чтобы удержание газа (W / ↑) до нажатия Enter или выхода из паузы срабатывало мгновенно.
- */
 function clearInputs(includeKeyboard = true) {
   for (let i = 0; i < INPUT_DIRECTIONS.length; i++) {
     const k = INPUT_DIRECTIONS[i];
@@ -293,17 +311,18 @@ function blurActiveElement() {
   }
 }
 
-/**
- * Синхронизирует визуальный класс .active и атрибут доступности aria-pressed у переключателя .mode-pill
- */
 function setPillActive(btn, isActive) {
   btn.classList.toggle('active', isActive);
   btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
 }
 
-/**
- * Универсальная привязка клика с автоматическим снятием фокуса с кнопки
- */
+function setGroupActiveByData(buttons, datasetKey, expectedVal) {
+  for (let i = 0; i < buttons.length; i++) {
+    const btn = buttons[i];
+    setPillActive(btn, btn.dataset[datasetKey] === expectedVal);
+  }
+}
+
 function bindClick(el, handler) {
   if (!el) return;
   el.addEventListener('click', (e) => {
@@ -314,23 +333,20 @@ function bindClick(el, handler) {
   });
 }
 
-/**
- * Универсальная привязка группы переключателей .mode-pill
- */
-function bindPillGroup(groupSelector, datasetKey, onSelect) {
-  const buttons = document.querySelectorAll(`${groupSelector} .mode-pill`);
-  buttons.forEach((btn) => {
+function bindPillGroup(buttons, datasetKey, onSelect) {
+  for (let i = 0; i < buttons.length; i++) {
+    const btn = buttons[i];
     bindClick(btn, () => {
       const value = btn.dataset[datasetKey];
       if (value !== undefined) {
         onSelect(value, buttons, btn);
       }
     });
-  });
+  }
 }
 
 /**
- * Единая перестройка трассы и потока машин/соперников под выбранный режим
+ * Перестройка трассы и потока машин/соперников с учётом лимита трафика текущего профиля
  */
 function initWorldForCurrentMode(playerGridSlot = null) {
   if (state.gameMode === 'circuit') {
@@ -338,17 +354,13 @@ function initWorldForCurrentMode(playerGridSlot = null) {
     resetCircuitRivals(playerGridSlot);
   } else {
     buildTrack();
-    resetTraffic(INITIAL_TRAFFIC_COUNT);
+    resetTraffic(getInitialTrafficCount());
   }
 }
 
 function syncSetupButtonsWithConfig() {
-  document.querySelectorAll('#track-mode-group .mode-pill').forEach((b) => {
-    setPillActive(b, b.dataset.mode === state.gameMode);
-  });
-  document.querySelectorAll('#difficulty-group .mode-pill').forEach((b) => {
-    setPillActive(b, b.dataset.diff === state.difficulty);
-  });
+  setGroupActiveByData(pillGroups.trackMode, 'mode', state.gameMode);
+  setGroupActiveByData(pillGroups.difficulty, 'diff', state.difficulty);
 }
 
 function isSettingsOpen() {
@@ -362,28 +374,16 @@ function syncSettingsUI() {
   const surfaceVal = state.settings.roadSurface === 'dry' ? 'dry' : 'wet';
   const soundVal = audio.muted ? 'off' : 'on';
   const fpsVal = state.settings.showFps ? 'on' : 'off';
+  const autoScaleVal = state.settings.autoScaleEnabled !== false ? 'on' : 'off';
 
-  document.querySelectorAll('#settings-lang-group .mode-pill').forEach((b) => {
-    setPillActive(b, b.dataset.lang === langVal);
-  });
-  document.querySelectorAll('#settings-quality-group .mode-pill').forEach((b) => {
-    setPillActive(b, b.dataset.quality === qualityVal);
-  });
-  document.querySelectorAll('#settings-particles-group .mode-pill').forEach((b) => {
-    setPillActive(b, b.dataset.particles === particlesVal);
-  });
-  document.querySelectorAll('#settings-light-group .mode-pill').forEach((b) => {
-    setPillActive(b, b.dataset.light === state.settings.lightStyle);
-  });
-  document.querySelectorAll('#settings-surface-group .mode-pill').forEach((b) => {
-    setPillActive(b, b.dataset.surface === surfaceVal);
-  });
-  document.querySelectorAll('#settings-sound-group .mode-pill').forEach((b) => {
-    setPillActive(b, b.dataset.sound === soundVal);
-  });
-  document.querySelectorAll('#settings-fps-group .mode-pill').forEach((b) => {
-    setPillActive(b, b.dataset.fps === fpsVal);
-  });
+  setGroupActiveByData(pillGroups.lang, 'lang', langVal);
+  setGroupActiveByData(pillGroups.quality, 'quality', qualityVal);
+  setGroupActiveByData(pillGroups.particles, 'particles', particlesVal);
+  setGroupActiveByData(pillGroups.light, 'light', state.settings.lightStyle);
+  setGroupActiveByData(pillGroups.surface, 'surface', surfaceVal);
+  setGroupActiveByData(pillGroups.sound, 'sound', soundVal);
+  setGroupActiveByData(pillGroups.fps, 'fps', fpsVal);
+  setGroupActiveByData(pillGroups.autoScale, 'autoscale', autoScaleVal);
 
   const isMuted = Boolean(audio.muted);
   const label = isMuted ? t('muteOff') : t('muteOn');
@@ -427,8 +427,10 @@ function openSettings() {
   blurActiveElement();
   syncSettingsUI();
   setDevSettingsOpen(false);
+  audio.update(0, false, false, false);
   startScreen.classList.add('hidden');
   settingsScreen.classList.remove('hidden');
+  needsPausedRedraw = true;
 }
 
 function closeSettings() {
@@ -439,6 +441,7 @@ function closeSettings() {
   if (state.gameState === STATE.TITLE) {
     startScreen.classList.remove('hidden');
   }
+  resetLoopTiming();
 }
 
 function updateMobileTopBarState() {
@@ -523,6 +526,9 @@ function resizeCanvas() {
   const finalW = Math.floor(targetW);
   const finalH = Math.floor(targetH);
 
+  state.viewportCssW = finalW;
+  state.viewportCssH = finalH;
+
   wrapper.style.width = `${finalW}px`;
   wrapper.style.height = `${finalH}px`;
 
@@ -540,9 +546,6 @@ function resizeCanvas() {
   needsPausedRedraw = true;
 }
 
-/**
- * Коалесценция частых событий resize (например, анимация адресной строки на мобильных) до 1 раза за кадр
- */
 function scheduleResize() {
   touchRectsDirty = true;
   if (resizeRafId !== 0) return;
@@ -575,13 +578,17 @@ function resumeGame() {
   if (pauseScreen) pauseScreen.classList.add('hidden');
 }
 
+/**
+ * Старт нового заезда: сохраняет уже откалиброванный fxQualityScale между рестартами,
+ * исключая просадки FPS в первые секунды гонки на слабых девайсах.
+ */
 function startGame() {
   blurActiveElement();
   audio.init();
   clearInputs(false);
   loadSavedRecords();
   resetRunState();
-  resetFxQualityScaler();
+  syncRenderProfile();
   applyCanvasBufferSize();
   invalidateHudCache();
 
@@ -603,7 +610,6 @@ function startGame() {
 
     const { gridCol, backFromStartLine } = getCircuitGridSlotPose(playerGridSlot);
     state.playerX = gridCol;
-    // Позиционируем камеру с учётом смещения PLAYER_Z + PLAYER_CENTER_OFFSET_Z, чтобы машина игрока встала ровно в свой слот
     state.position = MathUtil.wrap(
       -backFromStartLine - (PLAYER_Z + PLAYER_CENTER_OFFSET_Z),
       state.trackLength
@@ -617,7 +623,7 @@ function startGame() {
       buildTrack();
     }
     state.position = 0;
-    resetTraffic(INITIAL_TRAFFIC_COUNT);
+    resetTraffic(getInitialTrafficCount());
   }
 
   if (touchControls) {
@@ -634,13 +640,11 @@ function startGame() {
     showBanner(t('bannerStartHighway', { mode: modeLabel }), '#00f0ff', 1.8);
   }
 
-  // Сбрасываем эталон времени после генерации трассы и раскладки DOM, исключая скачок dt в первом кадре гонки
   resetLoopTiming();
 }
 
 function triggerGameOver(reasonTitle = null) {
   const finalReason = reasonTitle || t('goTimeUp');
-  // Фиксируем положение машины игрока на трассе, чтобы камера проехала мимо и продолжила движение без неё
   state.stoppedPlayerZ = getPlayerWorldZ();
   state.stoppedPlayerX = state.playerX;
   state.stoppedPlayerYaw = MathUtil.clamp(state.steerVisual * 0.22 + state.playerVX * 0.14, -0.34, 0.34);
@@ -653,6 +657,7 @@ function triggerGameOver(reasonTitle = null) {
   state.isSlipstreaming = false;
   clearInputs(false);
   state.gameState = STATE.GAMEOVER;
+  invalidateHudCache();
   if (pauseScreen) pauseScreen.classList.add('hidden');
   if (touchControls) touchControls.classList.remove('active');
   updateMobileTopBarState();
@@ -665,7 +670,6 @@ function triggerGameOver(reasonTitle = null) {
 
   if (state.gameMode === 'circuit') {
     loadSavedRecords();
-    // Округляем средний темп круга до десятых до сравнения с сохранённым рекордом, исключая ложный «Новый рекорд»
     const roundedLapAvgKmh = state.bestLapAvgKmh !== null
       ? Math.round(state.bestLapAvgKmh * 10) / 10
       : null;
@@ -762,7 +766,7 @@ function returnToMenu() {
   blurActiveElement();
   clearInputs(false);
   resetRunState();
-  resetFxQualityScaler();
+  syncRenderProfile();
   applyCanvasBufferSize();
   invalidateHudCache();
 
@@ -798,9 +802,11 @@ if (window.visualViewport) {
 }
 
 // Переключатели режима трассы, сложности и графических/звуковых настроек
-bindPillGroup('#track-mode-group', 'mode', (nextMode, buttons, activeBtn) => {
+bindPillGroup(pillGroups.trackMode, 'mode', (nextMode, buttons, activeBtn) => {
   if (nextMode === state.gameMode) return;
-  buttons.forEach((b) => setPillActive(b, b === activeBtn));
+  for (let i = 0; i < buttons.length; i++) {
+    setPillActive(buttons[i], buttons[i] === activeBtn);
+  }
   state.gameMode = nextMode;
   loadSavedRecords();
   state.position = 0;
@@ -810,9 +816,11 @@ bindPillGroup('#track-mode-group', 'mode', (nextMode, buttons, activeBtn) => {
   resetLoopTiming();
 });
 
-bindPillGroup('#difficulty-group', 'diff', (nextDiff, buttons, activeBtn) => {
+bindPillGroup(pillGroups.difficulty, 'diff', (nextDiff, buttons, activeBtn) => {
   if (nextDiff === state.difficulty) return;
-  buttons.forEach((b) => setPillActive(b, b === activeBtn));
+  for (let i = 0; i < buttons.length; i++) {
+    setPillActive(buttons[i], buttons[i] === activeBtn);
+  }
   state.difficulty = nextDiff;
   loadSavedRecords();
   if (state.gameMode === 'circuit') {
@@ -820,7 +828,7 @@ bindPillGroup('#difficulty-group', 'diff', (nextDiff, buttons, activeBtn) => {
   }
 });
 
-bindPillGroup('#settings-lang-group', 'lang', (val) => {
+bindPillGroup(pillGroups.lang, 'lang', (val) => {
   const nextLang = val === 'en' ? 'en' : 'ru';
   if (nextLang === state.settings.language) return;
   state.settings.language = nextLang;
@@ -832,28 +840,33 @@ bindPillGroup('#settings-lang-group', 'lang', (val) => {
   resizeCanvas();
 });
 
-bindPillGroup('#settings-quality-group', 'quality', (val) => {
+bindPillGroup(pillGroups.quality, 'quality', (val) => {
   const nextQuality =
     val === 'low' || val === 'medium' || val === 'high' || val === 'ultra' ? val : 'high';
   if (nextQuality === state.settings.graphicsQuality) return;
   state.settings.graphicsQuality = nextQuality;
+  // Синхронизируем сопутствующие переключатели (отражения, мягкий свет, частицы) с выбранным пресетом
+  applyQualityPresetDefaults(nextQuality);
   resetFxQualityScaler();
   applyCanvasBufferSize();
+  if (state.gameState === STATE.TITLE && state.gameMode !== 'circuit') {
+    resetTraffic(getInitialTrafficCount());
+  }
   saveSettings();
   syncSettingsUI();
   resetLoopTiming();
 });
 
-bindPillGroup('#settings-particles-group', 'particles', (val) => {
+bindPillGroup(pillGroups.particles, 'particles', (val) => {
   state.settings.particlesEnabled = val === 'on';
   if (!state.settings.particlesEnabled) {
-    state.particles = [];
+    clearParticles();
   }
   saveSettings();
   syncSettingsUI();
 });
 
-bindPillGroup('#settings-light-group', 'light', (val) => {
+bindPillGroup(pillGroups.light, 'light', (val) => {
   state.settings.lightStyle = val === 'soft' ? 'soft' : 'hard';
   resetFxQualityScaler();
   applyCanvasBufferSize();
@@ -861,7 +874,7 @@ bindPillGroup('#settings-light-group', 'light', (val) => {
   syncSettingsUI();
 });
 
-bindPillGroup('#settings-surface-group', 'surface', (val) => {
+bindPillGroup(pillGroups.surface, 'surface', (val) => {
   state.settings.roadSurface = val === 'dry' ? 'dry' : 'wet';
   resetFxQualityScaler();
   applyCanvasBufferSize();
@@ -869,14 +882,25 @@ bindPillGroup('#settings-surface-group', 'surface', (val) => {
   syncSettingsUI();
 });
 
-bindPillGroup('#settings-sound-group', 'sound', (val) => {
+bindPillGroup(pillGroups.sound, 'sound', (val) => {
   setSoundEnabled(val === 'on');
 });
 
-bindPillGroup('#settings-fps-group', 'fps', (val) => {
+bindPillGroup(pillGroups.fps, 'fps', (val) => {
   state.settings.showFps = val === 'on';
   saveSettings();
   syncSettingsUI();
+});
+
+bindPillGroup(pillGroups.autoScale, 'autoscale', (val) => {
+  const enabled = val === 'on';
+  if (enabled === state.settings.autoScaleEnabled) return;
+  state.settings.autoScaleEnabled = enabled;
+  resetFxQualityScaler();
+  applyCanvasBufferSize();
+  saveSettings();
+  syncSettingsUI();
+  resetLoopTiming();
 });
 
 // Основные кнопки навигации по экранам
@@ -899,7 +923,7 @@ bindClick(devSettingsToggle, () => {
 bindClick(desktopMuteBtn, handleToggleMute);
 bindClick(mobileMuteBtn, handleToggleMute);
 
-// Клавиатура (физическое состояние kbInput отслеживается независимо от экрана, с защитой от автоповтора на хоткеях)
+// Клавиатура
 window.addEventListener('keydown', (e) => {
   if (e.ctrlKey || e.altKey || e.metaKey) return;
 
@@ -977,7 +1001,6 @@ window.addEventListener('blur', () => {
   pauseGame();
 });
 
-// Мультитач-управление по предварительно закэшированным прямоугольникам кнопок (0 вызовов getBoundingClientRect в процессе руления)
 function updateTouchesFromList(touchList) {
   if (state.isPaused || state.gameState !== STATE.PLAYING) {
     clearInputs(false);
@@ -1091,11 +1114,12 @@ window.addEventListener('mouseup', () => {
 });
 
 /**
- * Главный игровой цикл с подавлением джиттера интервалов requestAnimationFrame и авто-скейлером FPS
+ * Главный игровой цикл с подавлением джиттера rAF, заморозкой 3D-рендера на паузе/в настройках
+ * и троттлингом фонового демо до 30 FPS на слабых и мобильных устройствах.
  */
 function gameLoop(now) {
-  // На паузе не крутим холостую перерисовку 3D-сцены в 60–240 FPS (перерисовываем только при входе или ресайзе)
-  if (state.gameState === STATE.PLAYING && state.isPaused) {
+  // На паузе или при открытом экране настроек не крутим холостую перерисовку 3D-сцены
+  if ((state.gameState === STATE.PLAYING && state.isPaused) || isSettingsOpen()) {
     lastTimestamp = now;
     audio.update(0, false, false, false);
     if (needsPausedRedraw) {
@@ -1106,13 +1130,23 @@ function gameLoop(now) {
     return;
   }
 
+  // На мобильных и на пресете Low ограничиваем фоновый демо-пролёт под меню и Game Over до ~30 FPS
+  // (если разработчик включил showFps для замеров, лимит отключается)
+  if (
+    state.gameState !== STATE.PLAYING &&
+    !state.settings.showFps &&
+    (state.cachedIsTouch || getActiveRenderProfile().tier === 'low') &&
+    now - lastTimestamp < DEMO_THROTTLE_INTERVAL_MS
+  ) {
+    requestAnimationFrame(gameLoop);
+    return;
+  }
+
   const maxDelta = GAME_CONFIG.screen.maxFrameDeltaSec;
   const rawDt = (now - lastTimestamp) * 0.001;
   lastTimestamp = now;
 
   const clampedDt = Math.min(maxDelta, Math.max(0.001, rawDt));
-  // Если отклонение кадра укладывается в обычный фазовый шум VSync (< 40%), мягко фильтруем шаг симуляции;
-  // при реальной просадке FPS или смене частоты экрана мгновенно принимаем фактический clampedDt.
   if (Math.abs(clampedDt - smoothedDt) < smoothedDt * 0.40) {
     smoothedDt += (clampedDt - smoothedDt) * 0.25;
   } else {
@@ -1136,7 +1170,7 @@ function gameLoop(now) {
   requestAnimationFrame(gameLoop);
 }
 
-// Инициализация при запуске (без вызова audio.init() до первого пользовательского жеста)
+// Инициализация при запуске
 audio.muted = !state.settings.soundEnabled;
 syncRenderProfile();
 applyDomTranslations();

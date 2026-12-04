@@ -171,8 +171,7 @@ function fillFallbackRoadSample(targetCamZ, out) {
 }
 
 /**
- * Полная перспективная 3D-отрисовка автомобиля с адаптивными порогами LOD из renderProfile,
- * ранним отсечением за холмами и сокращением невидимой геометрии дальних машин.
+ * Перспективная 3D-отрисовка автомобиля с единой геометрией кузова без микро-LOD ветвлений
  */
 export function render3DCar(ctx, opts) {
   const LOGICAL_WIDTH = state.logicalWidth;
@@ -203,12 +202,13 @@ export function render3DCar(ctx, opts) {
   const far = sampleRoadAtZ(zFar, _farSample) || (opts.useFallback ? fillFallbackRoadSample(opts.camZ + halfLen, _farSample) : null);
   if (!near || !far || near.scale <= 0 || far.scale <= 0) return;
 
-  // Учитываем cos(yaw) в ширине сечений, чтобы корпус не «раздувался» поперёк дороги при сильном заносе
+  // Пропускаем вызовы Math.cos / Math.tan для прямолинейно движущегося потока (yaw ≈ 0)
   const carYaw = opts.yaw || 0;
-  const yawCos = Math.cos(carYaw);
-  const yawSlope = Math.tan(carYaw);
-  const nearWorldX = opts.worldX - effectiveNearOffset * yawSlope;
-  const farWorldX = opts.worldX + halfLen * yawSlope;
+  const hasYaw = Math.abs(carYaw) > 1e-4;
+  const yawCos = hasYaw ? Math.cos(carYaw) : 1;
+  const yawSlope = hasYaw ? Math.tan(carYaw) : 0;
+  const nearWorldX = hasYaw ? (opts.worldX - effectiveNearOffset * yawSlope) : opts.worldX;
+  const farWorldX = hasYaw ? (opts.worldX + halfLen * yawSlope) : opts.worldX;
 
   const baseWNear = opts.w * near.scale * ROAD_WIDTH * PROJ_HALF_WIDTH;
   const baseWFar = opts.w * far.scale * ROAD_WIDTH * PROJ_HALF_WIDTH;
@@ -223,9 +223,8 @@ export function render3DCar(ctx, opts) {
   const wFar = baseWFar * yawCos;
   const hFar = baseWFar * 0.58 * opts.h;
 
-  const minVisibleW = (!opts.isPlayer && isLowTier) ? 3.2 : 2.2;
   if (
-    wNear < minVisibleW ||
+    wNear < 2.2 ||
     Math.max(cxNear + wNear, cxFar + wFar) < -48 ||
     Math.min(cxNear - wNear, cxFar - wFar) > LOGICAL_WIDTH + 48
   ) {
@@ -234,10 +233,10 @@ export function render3DCar(ctx, opts) {
 
   const silLodW = profile.carSilhouetteLodW || CAR_SILHOUETTE_LOD_W;
   const midLodW = profile.carMidLodW !== undefined ? profile.carMidLodW : 22;
-  const isSilhouetteLod = !opts.isPlayer && wNear < silLodW;
-  const isMidLod = !opts.isPlayer && midLodW > 0 && wNear < midLodW;
+  const isSilhouetteLod = !opts.isPlayer && !isUltra && wNear < silLodW;
+  const isMidLod = !opts.isPlayer && !isUltra && midLodW > 0 && wNear < midLodW;
 
-  const labelPadTop = (!opts.isPlayer && opts.isRival && (!isSilhouetteLod || isUltra) && wNear > 26) ? 18 : 0;
+  const labelPadTop = (!opts.isPlayer && opts.isRival && !isSilhouetteLod && wNear > 26) ? 18 : 0;
   const approxTopY = Math.min(cyNear - hNear * 1.18, cyFar - hFar * 1.18) - labelPadTop;
   const approxBotY = Math.max(cyNear + hNear * 0.38, cyFar + hFar * 0.25);
 
@@ -304,14 +303,14 @@ export function render3DCar(ctx, opts) {
   C.showRearPanel = nearFrac < 0.03;
 
   evalCarSection(C, Math.max(0.0, nearFrac), C.s0);
-  if (isActivePlayer) {
-    evalCarSection(C, Math.max(C.tAxleNear, nearFrac), C.saNearAxle);
-  }
+  evalCarSection(C, 1.0, C.s1);
   evalCarSection(C, Math.max(C.tCR, nearFrac), C.sCabinRear);
   evalCarSection(C, Math.max(C.tRR, nearFrac), C.sRoofRear);
   evalCarSection(C, Math.max(C.tRF, nearFrac), C.sRoofFront);
   evalCarSection(C, Math.max(C.tCF, nearFrac), C.sCabinFront);
-  evalCarSection(C, 1.0, C.s1);
+  if (isActivePlayer) {
+    evalCarSection(C, Math.max(C.tAxleNear, nearFrac), C.saNearAxle);
+  }
 
   if (isActivePlayer) {
     const a = state.playerScreenAnchors;
@@ -380,10 +379,10 @@ export function render3DCar(ctx, opts) {
   // 1. Контактная тень под днищем
   renderCarShadow(ctx, C, isSilhouetteLod);
 
-  // 2. Протекторы колёс под днищем:
-  // на силуэтном LOD пропускаются, на среднем LOD и на Low у чужих авто пропускается скрытая дальняя ось
+  // 2. Протекторы колёс под днищем (на Medium пропускаем дальнюю ось, когда авто идёт строго по оси зрения)
   if (!isSilhouetteLod) {
-    if (!isMidLod && (!isLowTier || opts.isPlayer)) {
+    const drawFarAxleTread = opts.isPlayer || isUltra || profile.tier === 'high' || (!isMidLod && !isLowTier && C.flankVisibility >= 0.06);
+    if (drawFarAxleTread) {
       renderWheelTread(ctx, C, C.hiddenFlankSign, C.tAxleFar);
       renderWheelTread(ctx, C, C.visibleFlankSign, C.tAxleFar);
     }
@@ -391,7 +390,7 @@ export function render3DCar(ctx, opts) {
     renderWheelTread(ctx, C, C.visibleFlankSign, C.tAxleNear);
   }
 
-  // 3. Передний капот (или дальний багажник встречки) с копотью моторного отсека через запечённый LUT
+  // 3. Передний капот (или дальний багажник встречки) с копотью моторного отсека
   const sCF = C.sCabinFront;
   const sRF = C.sRoofFront;
   const sRR = C.sRoofRear;
@@ -399,7 +398,7 @@ export function render3DCar(ctx, opts) {
   const hoodRearY = sCF.cy - sCF.h * BODY_SHOULDER;
   const hoodFrontY = s1.cy - s1.h * BODY_SHOULDER;
 
-  if (isUltra || !isSilhouetteLod || opts.dir === -1) {
+  if (!isSilhouetteLod || opts.dir === -1) {
     fillQuad(
       ctx,
       sCF.cx - sCF.w * BODY_W_TOP, hoodRearY,
@@ -435,27 +434,27 @@ export function render3DCar(ctx, opts) {
   }
 
   // 4. Видимые нижние боковины и перспективные колёсные арки
-  const minFlankDrawPx = (isSilhouetteLod && !isUltra) ? 1.2 : 0.35;
+  const minFlankDrawPx = isSilhouetteLod ? 1.2 : 0.35;
   if (leftFlankSpanPx > minFlankDrawPx) {
     renderLowerFlank(ctx, C, opts, -1, leftFlankSpanPx, isSilhouetteLod);
-    if (!isSilhouetteLod && (!isLowTier || opts.isPlayer || leftFlankSpanPx > 2.4)) {
+    if (!isSilhouetteLod) {
       renderSideWheelsAndArches(ctx, C, opts, -1, leftFlankSpanPx);
     }
   }
   if (rightFlankSpanPx > minFlankDrawPx) {
     renderLowerFlank(ctx, C, opts, 1, rightFlankSpanPx, isSilhouetteLod);
-    if (!isSilhouetteLod && (!isLowTier || opts.isPlayer || rightFlankSpanPx > 2.4)) {
+    if (!isSilhouetteLod) {
       renderSideWheelsAndArches(ctx, C, opts, 1, rightFlankSpanPx);
     }
   }
 
-  // 4б. Частицы дыма и искр из-под переднего капота: рисуются ПОВЕРХ капота и крыльев, но ЗА кабиной и крышей
+  // 4б. Частицы дыма и искр из-под переднего капота (между плоскостью капота и кабиной)
   if (opts.onAfterHood) {
     opts.onAfterHood(ctx);
   }
 
   // 5. Рамка лобового стекла / передние стойки и крыша
-  if ((isUltra || !isSilhouetteLod) && nearFrac < C.tCF) {
+  if (!isSilhouetteLod && nearFrac < C.tCF) {
     fillQuad(
       ctx,
       sRF.cx - sRF.w * C.roofHalfFrac, sRF.cy - sRF.h * ROOF_TOP,
@@ -464,7 +463,7 @@ export function render3DCar(ctx, opts) {
       sCF.cx - sCF.w * BODY_W_TOP, hoodRearY,
       C.pillarFrameColor
     );
-    if (!isSilhouetteLod && (!isMidLod || opts.dir === -1)) {
+    if (!isMidLod || opts.dir === -1) {
       fillQuad(
         ctx,
         sRF.cx - sRF.w * C.innerGlassRoofFrac, sRF.cy - sRF.h * GLASS_TOP,
@@ -488,9 +487,9 @@ export function render3DCar(ctx, opts) {
   }
 
   // 6. Видимые боковины кабины и боковые стёкла
-  if (isUltra || !isSilhouetteLod) {
-    renderCabinFlankAndWindow(ctx, C, opts, C.hiddenFlankSign, isSilhouetteLod);
-    renderCabinFlankAndWindow(ctx, C, opts, C.visibleFlankSign, isSilhouetteLod);
+  if (!isSilhouetteLod) {
+    renderCabinFlankAndWindow(ctx, C, opts, C.hiddenFlankSign, false);
+    renderCabinFlankAndWindow(ctx, C, opts, C.visibleFlankSign, false);
   } else if (C.visibleFlankSpanPx > 1.2) {
     renderCabinFlankAndWindow(ctx, C, opts, C.visibleFlankSign, true);
   }
@@ -503,7 +502,7 @@ export function render3DCar(ctx, opts) {
     renderPlayerBodyLightSweep(ctx, C, opts);
   }
 
-  // 9. Ближняя торцевая панель (корма / передок, оптика, номера, антикрыло, ореолы)
+  // 9. Ближняя торцевая панель (корма / передок, оптика, мип-номера, антикрыло, ореолы)
   if (C.showRearPanel) {
     renderCarNearPanel(ctx, C, opts, isSilhouetteLod);
   }
@@ -513,19 +512,24 @@ export function render3DCar(ctx, opts) {
 }
 
 /**
- * Обёртка отрисовки автомобиля гражданского трафика или ИИ-соперника (0 аллокаций объекта параметров).
- * distRatio масштабируется от активной дальности profile.drawDistance для плавного проявления у горизонта.
+ * Обёртка отрисовки автомобиля гражданского трафика или ИИ-соперника с ранним отсечением по активной дальности
  */
 export function renderTrafficCar(ctx, car, precomputedCamZ = null) {
   const carCamZ = precomputedCamZ !== null
     ? precomputedCamZ
     : getShortestTrackDz(state.position, car.z, state.trackLength);
+  const lenZ = car.lenZ || Math.round(SEGMENT_LENGTH * 1.3);
+  if (carCamZ + lenZ * 0.5 <= MIN_CAR_CAM_Z) return;
+
+  const activeDrawDist = getActiveRenderProfile().drawDistance || DRAW_DISTANCE;
+  const distRatio = carCamZ / (activeDrawDist * SEGMENT_LENGTH);
+  if (distRatio >= 1.0) return;
+
   const isHighBeamFlashing =
     car.dir === -1 &&
     car.highBeamFlashTimer > 0 &&
     !car.damagedByPlayer &&
     Math.floor(state.animClockMs / 95) % 2 === 0;
-  const activeDrawDist = getActiveRenderProfile().drawDistance || DRAW_DISTANCE;
 
   const o = _trafficCarOpts;
   o.isRival = Boolean(car.isRival);
@@ -533,13 +537,13 @@ export function renderTrafficCar(ctx, car, precomputedCamZ = null) {
   o.dir = car.dir;
   o.w = car.w;
   o.h = car.h;
-  o.lenZ = car.lenZ || Math.round(SEGMENT_LENGTH * 1.3);
+  o.lenZ = lenZ;
   o.primary = car.primary;
   o.secondary = car.secondary;
   o.worldX = car.x;
   o.centerZ = car.z;
   o.camZ = carCamZ;
-  o.distRatio = carCamZ / (activeDrawDist * SEGMENT_LENGTH);
+  o.distRatio = distRatio;
   o.yaw = car.yaw || 0;
   o.braking = Boolean(car.braking || car.speed < 25);
   o.damagedByPlayer = Boolean(car.damagedByPlayer);
@@ -594,7 +598,6 @@ export function renderPlayerCar(ctx, parkedCamZ = null, onAfterHood = null) {
     state.gameState === STATE.PLAYING &&
     state.raceCountdownTimer <= 0 &&
     (state.speed < -2 || (input.down && !input.up && state.speed <= 2));
-  // Стоп-сигналы гаснут сразу при нажатии газа (не горят на старте при разгоне)
   const isBraking = isParkedDetach
     ? true
     : (!isTitleDemo && !isReversing && ((input.down && state.speed > 2) || (input.up && input.down) || (!input.up && Math.abs(state.speed) < 15)));

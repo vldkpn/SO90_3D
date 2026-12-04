@@ -23,11 +23,28 @@ import {
 // Переиспользуемый scratch-слот передней кромки антикрыла (0 аллокаций в кадре)
 const _secWingFront = createSectionSlot();
 
-// Кэши offscreen-спрайтов для номеров и позывных соперников (исключают ежекадровый fillText/strokeText и смену ctx.font)
-const MAX_TRAFFIC_PLATE_CACHE = 96;
-const trafficPlateCache = new Map();
+// Кэши запечённых offscreen-спрайтов номеров и позывных соперников (0 вызовов fillText и 0 аллокаций ключей в кадре)
 const rivalLabelCache = new Map();
 let playerPlateSprites = null;
+let trafficPlateMipSets = null;
+
+/**
+ * Создаёт уменьшенный в 2 раза мип-уровень текстуры номерного знака с билинейной фильтрацией
+ */
+function buildHalfMipCanvas(srcCanvas, targetW, targetH) {
+  const mip = document.createElement('canvas');
+  mip.width = targetW;
+  mip.height = targetH;
+  const mctx = mip.getContext('2d');
+  if (mctx) {
+    mctx.imageSmoothingEnabled = true;
+    if ('imageSmoothingQuality' in mctx) {
+      mctx.imageSmoothingQuality = 'high';
+    }
+    mctx.drawImage(srcCanvas, 0, 0, targetW, targetH);
+  }
+  return mip;
+}
 
 /**
  * Однократное запекание 3 состояний номерного знака игрока ('01': целый, потёртый, тотал)
@@ -66,37 +83,56 @@ function ensurePlayerPlateSprites() {
 }
 
 /**
- * Возвращает запечённый offscreen-спрайт номерного знака машины трафика (0 вызовов fillText в кадре)
+ * Однократно запекает 2 статические 3-уровневые мип-цепочки (48×24 -> 24×12 -> 12×6) имитации номера трафика
+ * (0: целый, 1: повреждённый). Заменяет до 288 динамических канвасов и строковый Map-поиск одной общей текстурой.
  */
-function getTrafficPlateSprite(plateText, damaged) {
-  const key = `${damaged ? 'D' : 'N'}_${plateText}`;
-  const cached = trafficPlateCache.get(key);
-  if (cached) return cached;
+function ensureTrafficPlateMipSets() {
+  if (trafficPlateMipSets) return trafficPlateMipSets;
 
   try {
-    const c = document.createElement('canvas');
-    c.width = 56;
-    c.height = 26;
-    const g = c.getContext('2d');
-    if (g) {
-      g.fillStyle = damaged ? '#8e889c' : '#f4f1ea';
-      g.fillRect(0, 0, 56, 26);
-      g.fillStyle = damaged ? '#495066' : '#2563eb';
-      g.fillRect(0, 0, 56, 6);
-      g.fillStyle = damaged ? '#2a2438' : '#140326';
-      g.font = '900 16px monospace';
-      g.textAlign = 'center';
-      g.textBaseline = 'middle';
-      g.fillText(plateText, 28, 16.5, 48);
+    const sets = [];
+    for (let stateIdx = 0; stateIdx < 2; stateIdx++) {
+      const damaged = stateIdx === 1;
+      const c0 = document.createElement('canvas');
+      c0.width = 48;
+      c0.height = 24;
+      const g = c0.getContext('2d');
+      if (g) {
+        g.fillStyle = damaged ? '#8e889c' : '#f4f1ea';
+        g.fillRect(0, 0, 48, 24);
+        g.fillStyle = damaged ? '#495066' : '#2563eb';
+        g.fillRect(0, 0, 48, 6);
+
+        // Чёткая симметричная имитация серии и цифр номера (выровнена по сетке пикселей без мыла при даунскейле)
+        g.fillStyle = damaged ? '#2a2438' : '#140326';
+        g.fillRect(5, 10, 5, 9);
+        g.fillRect(12, 10, 5, 9);
+        g.fillRect(20, 13, 4, 3);
+        g.fillRect(27, 10, 4, 9);
+        g.fillRect(33, 10, 4, 9);
+        g.fillRect(39, 10, 4, 9);
+      }
+      const c1 = buildHalfMipCanvas(c0, 24, 12);
+      const c2 = buildHalfMipCanvas(c1, 12, 6);
+      sets.push([c0, c1, c2]);
     }
-    if (trafficPlateCache.size >= MAX_TRAFFIC_PLATE_CACHE) {
-      trafficPlateCache.delete(trafficPlateCache.keys().next().value);
-    }
-    trafficPlateCache.set(key, c);
-    return c;
+    trafficPlateMipSets = sets;
   } catch (e) {
-    return null;
+    trafficPlateMipSets = null;
   }
+  return trafficPlateMipSets;
+}
+
+/**
+ * Выбирает подходящий мип-уровень номера трафика за O(1) без аллокаций строк и Map-поиска
+ */
+function selectTrafficPlateMip(damaged, plateH) {
+  const sets = ensureTrafficPlateMipSets();
+  if (!sets) return null;
+  const levels = sets[damaged ? 1 : 0];
+  if (plateH < 5.0) return levels[2];
+  if (plateH < 11.0) return levels[1];
+  return levels[0];
 }
 
 /**
@@ -142,10 +178,16 @@ function getRivalLabelSprite(num, name) {
 }
 
 /**
- * Отрисовка торцевой шайбы антикрыла спорткара
+ * Отрисовка торцевой шайбы антикрыла спорткара с плавным проявлением по дистанции без скачка на w0 = 16
  */
-function drawWingEndplate(ctx, w0, wingH, primary, rearXPos, rearTopYPos, frontXPos, frontTopYPos, scaleSide) {
-  if (w0 < 16) return;
+function drawWingEndplate(ctx, w0, wingH, primary, rearXPos, rearTopYPos, frontXPos, frontTopYPos, scaleSide, minW = 8) {
+  if (w0 < minW) return;
+  const fade = MathUtil.clamp((w0 - minW) / 7, 0, 1);
+  if (fade <= 0.02) return;
+
+  const prevAlpha = ctx.globalAlpha;
+  if (fade < 0.999) ctx.globalAlpha = prevAlpha * fade;
+
   const plateAbove = wingH * 0.22 * scaleSide;
   const plateBelow = wingH * 0.34 * scaleSide;
   fillQuad(
@@ -162,12 +204,14 @@ function drawWingEndplate(ctx, w0, wingH, primary, rearXPos, rearTopYPos, frontX
   ctx.moveTo(rearXPos, rearTopYPos - plateAbove + 1);
   ctx.lineTo(frontXPos, frontTopYPos - plateAbove * 0.85 + 1);
   ctx.stroke();
+
+  ctx.globalAlpha = prevAlpha;
 }
 
 /**
  * Отрисовка заднего антикрыла игрока и соперников (4 стадии целостности)
  */
-function renderCarSpoiler(ctx, C, opts, trunkLipY, drawEndplates) {
+function renderCarSpoiler(ctx, C, opts, trunkLipY, drawEndplates, endplateMinW) {
   const s0 = C.s0;
   const w0 = s0.w;
   const sWingFront = evalCarSection(C, 0.11, _secWingFront);
@@ -266,7 +310,7 @@ function renderCarSpoiler(ctx, C, opts, trunkLipY, drawEndplates) {
       '#140326'
     );
     if (drawEndplates) {
-      drawWingEndplate(ctx, w0, wingH, opts.primary, xOuterRear, outerRearY, xOuterFront, outerFrontY, 1);
+      drawWingEndplate(ctx, w0, wingH, opts.primary, xOuterRear, outerRearY, xOuterFront, outerFrontY, 1, endplateMinW);
     }
     return;
   }
@@ -298,8 +342,8 @@ function renderCarSpoiler(ctx, C, opts, trunkLipY, drawEndplates) {
     fillQuad(ctx, s0.cx - w0 * 0.43, leftRearY, s0.cx + w0 * 0.43, rightRearY, sWingFront.cx + sWingFront.w * 0.41, rightFrontY, sWingFront.cx - sWingFront.w * 0.41, leftFrontY, '#ffffff');
     fillQuad(ctx, s0.cx - w0 * 0.43, leftRearY, s0.cx + w0 * 0.43, rightRearY, s0.cx + w0 * 0.43, rightRearY + lipThickness, s0.cx - w0 * 0.43, leftRearY + lipThickness, '#140326');
     if (drawEndplates) {
-      drawWingEndplate(ctx, w0, wingH, opts.primary, s0.cx - w0 * 0.43, leftRearY, sWingFront.cx - sWingFront.w * 0.41, leftFrontY, 1);
-      drawWingEndplate(ctx, w0, wingH, opts.primary, s0.cx + w0 * 0.43, rightRearY, sWingFront.cx + sWingFront.w * 0.41, rightFrontY, 1);
+      drawWingEndplate(ctx, w0, wingH, opts.primary, s0.cx - w0 * 0.43, leftRearY, sWingFront.cx - sWingFront.w * 0.41, leftFrontY, 1, endplateMinW);
+      drawWingEndplate(ctx, w0, wingH, opts.primary, s0.cx + w0 * 0.43, rightRearY, sWingFront.cx + sWingFront.w * 0.41, rightFrontY, 1, endplateMinW);
     }
     return;
   }
@@ -316,8 +360,8 @@ function renderCarSpoiler(ctx, C, opts, trunkLipY, drawEndplates) {
   ctx.fillRect(s0.cx - w0 * 0.43, wingTopY, w0 * 0.86, lipThickness);
 
   if (drawEndplates) {
-    drawWingEndplate(ctx, w0, wingH, opts.primary, s0.cx - w0 * 0.43, wingTopY, sWingFront.cx - sWingFront.w * 0.41, wingFrontTopY, 1);
-    drawWingEndplate(ctx, w0, wingH, opts.primary, s0.cx + w0 * 0.43, wingTopY, sWingFront.cx + sWingFront.w * 0.41, wingFrontTopY, 1);
+    drawWingEndplate(ctx, w0, wingH, opts.primary, s0.cx - w0 * 0.43, wingTopY, sWingFront.cx - sWingFront.w * 0.41, wingFrontTopY, 1, endplateMinW);
+    drawWingEndplate(ctx, w0, wingH, opts.primary, s0.cx + w0 * 0.43, wingTopY, sWingFront.cx + sWingFront.w * 0.41, wingFrontTopY, 1, endplateMinW);
   }
 }
 
@@ -485,7 +529,7 @@ function drawIntegratedTurnLensBase(ctx, w0, lensX, lensY, lensW, lensH, isLit, 
 
 /**
  * Отрисовка ближней торцевой панели (корма для попутных, передок для встречных):
- * бампер, выхлоп, фары/стоп-сигналы, поворотники, кэшированные номера, антикрыло, ореолы и позывные.
+ * постоянные прямоугольные выхлопные трубы спорткара игрока, круглое пламя и мип-номера без pop-in.
  */
 export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
   const s0 = C.s0;
@@ -496,14 +540,22 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
   const isLowTier = profile.tier === 'low';
   const isUltra = profile.tier === 'ultra';
   const midLodW = profile.carMidLodW !== undefined ? profile.carMidLodW : 22;
-  const isDetailedCar = opts.isPlayer || midLodW <= 0 || w0 >= midLodW;
+  const isDetailedCar = opts.isPlayer || isUltra || midLodW <= 0 || w0 >= midLodW;
 
-  // Ультра-быстрый силуэтный LOD для далёкого трафика (на Ultra отключён ради бесшовного вида без скачков деталей)
+  // Дальний силуэтный LOD (< 8.5..11 px): включает тёмный пояс бампера, чтобы он не вспыхивал при приближении
   if (isSilhouetteLod && !isUltra) {
     fillQuad(
       ctx,
       s0.cx - w0 * BODY_W_BOT, s0.cy - s0.h * C.bodyClearance,
       s0.cx + w0 * BODY_W_BOT, s0.cy - s0.h * C.bodyClearance,
+      s0.cx + w0 * BODY_W_BUMPER_TOP, s0.cy - s0.h * C.bumperTop,
+      s0.cx - w0 * BODY_W_BUMPER_TOP, s0.cy - s0.h * C.bumperTop,
+      '#151124'
+    );
+    fillQuad(
+      ctx,
+      s0.cx - w0 * BODY_W_BUMPER_TOP, s0.cy - s0.h * C.bumperTop,
+      s0.cx + w0 * BODY_W_BUMPER_TOP, s0.cy - s0.h * C.bumperTop,
       s0.cx + w0 * BODY_W_TOP, trunkLipY,
       s0.cx - w0 * BODY_W_TOP, trunkLipY,
       opts.primary
@@ -525,10 +577,13 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
     return;
   }
 
+  // У трафика и соперников нижний пояс начинается от верхней кромки бампера (убирает овердроу под бампером)
+  const lowerBeltStartH = opts.isPlayer ? C.bodyClearance : C.bumperTop;
+  const lowerBeltStartW = opts.isPlayer ? BODY_W_BOT : BODY_W_BUMPER_TOP;
   fillQuad(
     ctx,
-    s0.cx - w0 * BODY_W_BOT, s0.cy - s0.h * C.bodyClearance,
-    s0.cx + w0 * BODY_W_BOT, s0.cy - s0.h * C.bodyClearance,
+    s0.cx - w0 * lowerBeltStartW, s0.cy - s0.h * lowerBeltStartH,
+    s0.cx + w0 * lowerBeltStartW, s0.cy - s0.h * lowerBeltStartH,
     s0.cx + w0 * BODY_W_MID, s0.cy - s0.h * BODY_MID,
     s0.cx - w0 * BODY_W_MID, s0.cy - s0.h * BODY_MID,
     opts.secondary
@@ -542,16 +597,24 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
     opts.primary
   );
 
-  if (isDetailedCar && (!isLowTier || opts.isPlayer) && w0 >= 14) {
-    ctx.strokeStyle = MathUtil.shadeHex(opts.primary, 1.18);
-    ctx.lineWidth = MathUtil.clamp(s0.h * 0.016, 1.0, 3.5);
-    ctx.beginPath();
-    ctx.moveTo(s0.cx - w0 * BODY_W_TOP, trunkLipY);
-    ctx.lineTo(s0.cx + w0 * BODY_W_TOP, trunkLipY);
-    ctx.stroke();
+  // Плавное проявление блика на кромке багажника без скачка на фиксированной ширине
+  const minLipStrokeW = isUltra ? 6 : 12;
+  if (isDetailedCar && (!isLowTier || opts.isPlayer) && w0 >= minLipStrokeW) {
+    const lipStrokeAlpha = opts.isPlayer ? 1 : MathUtil.clamp((w0 - minLipStrokeW) / 8, 0, 1);
+    if (lipStrokeAlpha > 0.02) {
+      const prevAlpha = ctx.globalAlpha;
+      if (lipStrokeAlpha < 0.999) ctx.globalAlpha = prevAlpha * lipStrokeAlpha;
+      ctx.strokeStyle = MathUtil.shadeHex(opts.primary, 1.18);
+      ctx.lineWidth = MathUtil.clamp(s0.h * 0.016, 1.0, 3.5);
+      ctx.beginPath();
+      ctx.moveTo(s0.cx - w0 * BODY_W_TOP, trunkLipY);
+      ctx.lineTo(s0.cx + w0 * BODY_W_TOP, trunkLipY);
+      ctx.stroke();
+      ctx.globalAlpha = prevAlpha;
+    }
   }
 
-  // Утопленная тёмная рамка-панель на багажнике игрока (в стиле Testarossa '90)
+  // Утопленная тёмная рамка-панель на багажнике игрока (единый вид на всех пресетах)
   if (opts.isPlayer) {
     const panelHalfW = w0 * 0.422;
     const panelX = s0.cx - panelHalfW;
@@ -578,10 +641,12 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
 
         const sepW = Math.max(0.9, w0 * 0.006);
         ctx.fillStyle = '#12020a';
-        ctx.fillRect(s0.cx - w0 * 0.2325 - sepW * 0.5, panelY + 1, sepW, panelH - 2);
-        ctx.fillRect(s0.cx + w0 * 0.2325 - sepW * 0.5, panelY + 1, sepW, panelH - 2);
-        ctx.fillRect(s0.cx - w0 * 0.132 - sepW * 0.5, panelY + 1, sepW, panelH - 2);
-        ctx.fillRect(s0.cx + w0 * 0.132 - sepW * 0.5, panelY + 1, sepW, panelH - 2);
+        ctx.beginPath();
+        ctx.rect(s0.cx - w0 * 0.2325 - sepW * 0.5, panelY + 1, sepW, panelH - 2);
+        ctx.rect(s0.cx + w0 * 0.2325 - sepW * 0.5, panelY + 1, sepW, panelH - 2);
+        ctx.rect(s0.cx - w0 * 0.132 - sepW * 0.5, panelY + 1, sepW, panelH - 2);
+        ctx.rect(s0.cx + w0 * 0.132 - sepW * 0.5, panelY + 1, sepW, panelH - 2);
+        ctx.fill();
       }
     }
   }
@@ -658,7 +723,7 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
     }
   }
 
-  if (!isSilhouetteLod) {
+  if (!isSilhouetteLod || isUltra) {
     fillQuad(
       ctx,
       s0.cx - w0 * BODY_W_BOT, s0.cy - s0.h * C.bodyClearance + leftBumperDrop,
@@ -693,7 +758,7 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
     }
   }
 
-  // Патрубки выхлопа и пламя форсажа / прострелов у машины игрока
+  // Прямоугольные сдвоенные патрубки выхлопа в духе суперкаров 80–90-х и круглое пламя форсажа
   if (opts.isPlayer) {
     const flameY = s0.cy - s0.h * (C.bodyClearance + 0.03);
     const leftPipeX = s0.cx - w0 * 0.26;
@@ -702,14 +767,19 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
     if (C.wNear >= 20) {
       const pipeRx = Math.max(2.0, w0 * 0.028);
       const pipeRy = Math.max(1.6, s0.h * 0.026);
-      ctx.fillStyle = '#090612';
-      ctx.strokeStyle = '#475569';
-      ctx.lineWidth = MathUtil.clamp(w0 * 0.008, 1.0, 2.5);
+      const rimPad = MathUtil.clamp(w0 * 0.008, 0.8, 2.2);
+
+      ctx.fillStyle = '#475569';
       ctx.beginPath();
-      ctx.ellipse(leftPipeX, flameY, pipeRx, pipeRy, 0, 0, Math.PI * 2);
-      ctx.ellipse(rightPipeX, flameY, pipeRx, pipeRy, 0, 0, Math.PI * 2);
+      ctx.rect(leftPipeX - pipeRx - rimPad, flameY - pipeRy - rimPad, (pipeRx + rimPad) * 2, (pipeRy + rimPad) * 2);
+      ctx.rect(rightPipeX - pipeRx - rimPad, flameY - pipeRy - rimPad, (pipeRx + rimPad) * 2, (pipeRy + rimPad) * 2);
       ctx.fill();
-      ctx.stroke();
+
+      ctx.fillStyle = '#090612';
+      ctx.beginPath();
+      ctx.rect(leftPipeX - pipeRx, flameY - pipeRy, pipeRx * 2, pipeRy * 2);
+      ctx.rect(rightPipeX - pipeRx, flameY - pipeRy, pipeRx * 2, pipeRy * 2);
+      ctx.fill();
     }
 
     if (opts.showExhaustFlame || opts.showBackfireFlame) {
@@ -778,7 +848,7 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
   let leftTurnLit = false;
   let rightTurnLit = false;
 
-  // --- Проход А: непрозрачная геометрия оптики, кэшированных номеров и спойлера ---
+  // --- Проход А: непрозрачная геометрия оптики, мип-номеров и спойлера ---
   if (isStreetTraffic && isDetailedCar && !isLowTier && opticFrameStyle !== 'none' && w0 > 8) {
     const housingPad = opticFrameStyle === 'full'
       ? Math.min(2.2, w0 * 0.010)
@@ -796,7 +866,7 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
   }
 
   if (opts.dir === -1) {
-    if (!isSilhouetteLod) {
+    if (!isSilhouetteLod || isUltra) {
       const grilleW = isStreetTraffic ? w0 * 0.37 : w0 * 0.42;
       ctx.fillStyle = '#0d091a';
       ctx.fillRect(s0.cx - grilleW * 0.5, leftLightY + lightH * 0.1, grilleW, lightH * 0.85);
@@ -870,7 +940,6 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
       rightRevCrackedLit
     );
 
-    // Номерной знак игрока '01' из запечённого спрайта (0 вызовов fillText и 0 save/restore при ровном знаке)
     const plateW = w0 * 0.19;
     const plateH = s0.h * 0.12;
     const plateY = s0.cy - s0.h * (C.bumperTop - 0.006) + (leftBumperDrop + rightBumperDrop) * 0.45;
@@ -921,52 +990,53 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
       }
     }
 
-    // Номерной знак трафика: на Ultra — плавное проявление с 5 px, на остальных профилях — быстрый порог LOD
-    const minPlateW = isLowTier ? 18 : (isUltra ? 5.0 : 8.0);
+    // Статическая 3-уровневая мип-текстура имитации номерного знака (единая текстура на весь поток)
+    const minPlateW = isUltra ? 4.5 : (isLowTier ? 14.0 : 7.5);
     if (opts.dir === 1 && w0 >= minPlateW) {
-      const plateW = w0 * 0.24;
-      const plateH = s0.h * 0.118;
-      const plateX = s0.cx - plateW * 0.5;
-      const plateY = s0.cy - s0.h * 0.525;
-      const prevAlpha = ctx.globalAlpha;
+      const plateVisAlpha = MathUtil.clamp((w0 - minPlateW) / 5.5, 0, 1);
+      if (plateVisAlpha > 0.02) {
+        const plateW = w0 * 0.24;
+        const plateH = s0.h * 0.118;
+        const plateX = s0.cx - plateW * 0.5;
+        const plateY = s0.cy - s0.h * 0.525;
+        const prevAlpha = ctx.globalAlpha;
+        if (plateVisAlpha < 0.999) ctx.globalAlpha = prevAlpha * plateVisAlpha;
 
-      if (isUltra) {
-        const plateVisAlpha = MathUtil.clamp((w0 - 5.0) / 5.5, 0, 1);
-        ctx.globalAlpha = prevAlpha * plateVisAlpha;
-      }
-
-      if (isDetailedCar && !isLowTier && plateH >= (isUltra ? 2.0 : 2.8)) {
-        const plateSprite = getTrafficPlateSprite(opts.plate || '90X', opts.damagedByPlayer);
-        if (plateSprite) {
-          ctx.drawImage(plateSprite, plateX, plateY, plateW, plateH);
+        const mipTex = selectTrafficPlateMip(opts.damagedByPlayer, plateH);
+        if (mipTex) {
+          ctx.drawImage(mipTex, plateX, plateY, plateW, plateH);
         } else {
           ctx.fillStyle = opts.damagedByPlayer ? '#8e889c' : '#f4f1ea';
           ctx.fillRect(plateX, plateY, plateW, plateH);
         }
-      } else {
-        ctx.fillStyle = opts.damagedByPlayer ? '#8e889c' : '#f4f1ea';
-        ctx.fillRect(plateX, plateY, plateW, plateH);
-      }
-
-      if (isUltra) {
         ctx.globalAlpha = prevAlpha;
       }
     }
   }
 
-  if (isStreetTraffic && opts.type === 'sport' && opts.dir === 1 && w0 > (isLowTier ? 24 : 16)) {
-    const lipH = s0.h * 0.055;
-    ctx.fillStyle = MathUtil.shadeHex(opts.secondary, 0.85);
-    ctx.fillRect(s0.cx - w0 * 0.43, trunkLipY - lipH, w0 * 0.86, lipH);
+  // Плавное проявление спойлера-губы у гражданских спорткаров без резкого скачка
+  const minSportLipW = isUltra ? 5.5 : (isLowTier ? 16 : 10);
+  if (isStreetTraffic && opts.type === 'sport' && opts.dir === 1 && w0 >= minSportLipW) {
+    const lipAlpha = MathUtil.clamp((w0 - minSportLipW) / 6, 0, 1);
+    if (lipAlpha > 0.02) {
+      const prevAlpha = ctx.globalAlpha;
+      if (lipAlpha < 0.999) ctx.globalAlpha = prevAlpha * lipAlpha;
+      const lipH = s0.h * 0.055;
+      ctx.fillStyle = MathUtil.shadeHex(opts.secondary, 0.85);
+      ctx.fillRect(s0.cx - w0 * 0.43, trunkLipY - lipH, w0 * 0.86, lipH);
+      ctx.globalAlpha = prevAlpha;
+    }
   }
 
-  if ((opts.isPlayer || opts.isRival) && w0 >= (isLowTier ? 12 : 5.5)) {
-    renderCarSpoiler(ctx, C, opts, trunkLipY, isDetailedCar && (!isLowTier || opts.isPlayer));
+  if ((opts.isPlayer || opts.isRival) && w0 >= (isLowTier ? 11 : (isUltra ? 3.5 : 5.5))) {
+    const endplateMinW = opts.isPlayer ? 8 : (isUltra ? 6.5 : 12);
+    renderCarSpoiler(ctx, C, opts, trunkLipY, isDetailedCar && (!isLowTier || opts.isPlayer), endplateMinW);
   }
 
-  // --- Проход Б: световые ореолы и анаморфные горизонтальные иглы (рисуются строго на 3D-глубине машины) ---
+  // --- Проход Б: световые ореолы и анаморфные горизонтальные иглы ---
   if (opts.dir === -1) {
-    const headlightHaloFade = MathUtil.clamp((w0 - 3.5) / 14, 0, 1);
+    const minOncomingHaloW = isLowTier ? 8.0 : 3.5;
+    const headlightHaloFade = MathUtil.clamp((w0 - minOncomingHaloW) / 12, 0, 1);
     if (headlightHaloFade > 0.01 && !opts.damagedByPlayer) {
       const beamRadius = opts.highBeamFlashing ? lightW * 2.55 : lightW * 1.25;
       const hardBeamColor = opts.highBeamFlashing ? 'rgba(210, 252, 255, 0.55)' : 'rgba(220, 250, 255, 0.22)';
@@ -980,7 +1050,6 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
       drawLightHalo(ctx, leftLampCx, lampCy, beamRadius, hardBeamColor, softBeamRadius, softBeamStops, headlightHaloFade);
       drawLightHalo(ctx, rightLampCx, lampCy, beamRadius, hardBeamColor, softBeamRadius, softBeamStops, headlightHaloFade);
 
-      // Анаморфная оптика 80-х при мигающем дальнем свете встречного потока (отключается на Low)
       if (profile.enableAnamorphic && opts.highBeamFlashing && w0 >= 10) {
         const flareW = MathUtil.clamp(w0 * 1.25, 36, 176);
         const flareH = MathUtil.clamp(lightH * 1.55, 3.0, 13);
@@ -989,7 +1058,8 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
         drawAnamorphicFlareImmediate(ctx, ANAMORPHIC_TYPE.CYAN, rightLampCx, lampCy, flareW, flareH, flareAlpha);
       }
 
-      const coneFade = MathUtil.clamp((w0 - 10) / 18, 0, 1);
+      const minConeW = isLowTier ? 14 : 10;
+      const coneFade = MathUtil.clamp((w0 - minConeW) / 18, 0, 1);
       if (opts.highBeamFlashing && coneFade > 0.01) {
         const coneTopY = leftLightY + lightH;
         const coneBotY = s0.cy + s0.h * 0.35;
@@ -1011,7 +1081,7 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
       }
     }
   } else {
-    const brakeHaloFade = MathUtil.clamp((w0 - (isLowTier ? 12.0 : 4.0)) / 14, 0, 1);
+    const brakeHaloFade = MathUtil.clamp((w0 - (isLowTier ? 9.0 : 4.0)) / 12, 0, 1);
     if (
       opts.braking &&
       brakeHaloFade > 0.01 &&
@@ -1054,7 +1124,6 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
         );
       }
 
-      // Деликатный розовый анаморфный блик на ярких стоп-сигналах ближних машин в режиме «Мокрый неон»
       if (profile.enableAnamorphic && isWetRoadActive() && w0 >= 32 && (leftTailLit || rightTailLit)) {
         const bFlareW = MathUtil.clamp(w0 * 0.54, 24, 86);
         const bFlareH = MathUtil.clamp(lightH * 0.95, 2.0, 8.0);
@@ -1098,7 +1167,8 @@ export function renderCarNearPanel(ctx, C, opts, isSilhouetteLod) {
       );
     }
   } else if (isStreetTraffic && (leftTurnLit || rightTurnLit)) {
-    const signalHaloFade = MathUtil.clamp((w0 - 3.5) / 10, 0, 1);
+    const minSignalHaloW = isLowTier ? 9.0 : 3.5;
+    const signalHaloFade = MathUtil.clamp((w0 - minSignalHaloW) / 10, 0, 1);
     if (signalHaloFade > 0.01) {
       const hardR = Math.max(turnW * 1.45, w0 * 0.095);
       const softR = Math.max(turnW * 3.2, w0 * 0.22);

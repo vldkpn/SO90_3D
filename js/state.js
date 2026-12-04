@@ -29,6 +29,31 @@ const VALID_QUALITY_SETTINGS = Object.freeze({
   ultra: true
 });
 
+// Фиксированный пул мономорфных объектов частиц (исключает аллокации и паузы GC во время заносов и аварий)
+const PARTICLE_POOL_CAPACITY = 260;
+const _particlePool = new Array(PARTICLE_POOL_CAPACITY);
+const _freeParticles = new Array(PARTICLE_POOL_CAPACITY);
+let _freeParticleCount = PARTICLE_POOL_CAPACITY;
+
+for (let i = 0; i < PARTICLE_POOL_CAPACITY; i++) {
+  const slot = {
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+    size: 1,
+    life: 0,
+    maxLife: 1,
+    color: '#ffffff',
+    gravity: 260,
+    expandRate: 0,
+    isHood: false,
+    _inPool: true
+  };
+  _particlePool[i] = slot;
+  _freeParticles[i] = slot;
+}
+
 export function queryTouchDevice() {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return false;
@@ -54,7 +79,7 @@ export function getActiveAspectRatio() {
 
 /**
  * Эвристический подбор стартового профиля графики при первом запуске или миграции старой настройки 'auto'.
- * Учитывает тип устройства, число логических ядер CPU и доступную память (navigator.deviceMemory).
+ * Корректно классифицирует бюджетные 8-ядерные смартфоны (Cortex-A53/A55 с <= 4 ГБ ОЗУ) и слабые ноутбуки в 'low'.
  */
 export function detectDefaultQualityTier() {
   const isTouch = queryTouchDevice();
@@ -63,16 +88,29 @@ export function detectDefaultQualityTier() {
   const memGb = nav && Number.isFinite(nav.deviceMemory) ? nav.deviceMemory : 0;
 
   if (isTouch) {
-    if ((memGb > 0 && memGb <= 3) || cores <= 4) {
+    // Бюджетные Android-устройства часто имеют 8 малых ядер и 2–4 ГБ ОЗУ; на iOS deviceMemory === 0
+    if (memGb > 0) {
+      if (memGb <= 4 || cores <= 4) {
+        return 'low';
+      }
+      return 'medium';
+    }
+    if (cores <= 4) {
+      return 'low';
+    }
+    const scr = typeof window !== 'undefined' && window.screen ? window.screen : null;
+    const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
+    const minSidePx = scr ? Math.min(scr.width || 360, scr.height || 360) * dpr : 720;
+    if (minSidePx <= 828) {
       return 'low';
     }
     return 'medium';
   }
 
-  if ((memGb > 0 && memGb <= 2) || cores <= 2) {
+  if ((memGb > 0 && memGb <= 4) || cores <= 4) {
     return 'low';
   }
-  if ((memGb > 0 && memGb <= 4) || cores <= 4) {
+  if ((memGb > 0 && memGb <= 6) || cores <= 6) {
     return 'medium';
   }
   return 'high';
@@ -96,11 +134,16 @@ function createRenderProfile(tier) {
     enableAnamorphic: preset.enableAnamorphic,
     enableBodyLightSweep: preset.enableBodyLightSweep,
     enableSoftShadows: preset.enableSoftShadows,
+    enableRoadHeadlights: Boolean(preset.enableRoadHeadlights),
+    fastCarWheels: Boolean(preset.fastCarWheels),
     carSilhouetteLodW: preset.carSilhouetteLodW,
     carMidLodW: preset.carMidLodW,
     buildingDetailMinSpanPx: preset.buildingDetailMinSpanPx,
     oceanWaveMult: preset.oceanWaveMult,
     maxParticles: preset.maxParticles,
+    initialTrafficCount: preset.initialTrafficCount || GAME_CONFIG.traffic.initialCount,
+    maxTrafficCount: preset.maxTrafficCount || GAME_CONFIG.traffic.maxCount,
+    maxSkidMarks: preset.maxSkidMarks || GAME_CONFIG.playerVisuals.maxSkidMarks,
     hudUpdateIntervalMs: preset.hudUpdateIntervalMs,
     disableAutoScale: Boolean(preset.disableAutoScale)
   };
@@ -135,9 +178,9 @@ function createPlayerScreenAnchors(logicalWidth) {
 }
 
 /**
- * Единый источник начальных значений параметров заезда (используется и при старте, и в resetRunState)
+ * Начальные значения параметров заезда (без пересоздания коллекций particles и passedCheckpointUids)
  */
-function createInitialRunState() {
+function createInitialRunFields() {
   const startFov = BASE_FOV - 4;
   return {
     isPaused: false,
@@ -186,7 +229,6 @@ function createInitialRunState() {
     // Прогресс вперёд и защита одометра от заднего хода
     netForwardZ: PLAYER_Z + PLAYER_CENTER_OFFSET_Z,
     maxNetForwardZ: PLAYER_Z + PLAYER_CENTER_OFFSET_Z,
-    passedCheckpointUids: new Set(),
 
     // Повреждения, перегрев и таймеры эффектов
     collisionCount: 0,
@@ -215,8 +257,7 @@ function createInitialRunState() {
     hillOffset: 0,
     cityOffset: 0,
 
-    // Эффекты и центральный баннер уведомлений
-    particles: [],
+    // Центральный баннер уведомлений
     bannerText: '',
     bannerColor: '#ffbe0b',
     bannerTimer: 0
@@ -226,6 +267,7 @@ function createInitialRunState() {
 const initialAspect = getActiveAspectRatio();
 const initialLogicalWidth = Math.round(LOGICAL_HEIGHT * initialAspect);
 const initialTier = detectDefaultQualityTier();
+const initialPreset = QUALITY_PRESETS[initialTier] || QUALITY_PRESETS.high;
 const initialProfile = createRenderProfile(initialTier);
 
 /**
@@ -235,6 +277,8 @@ export const state = {
   // Экран и рендер
   aspectRatio: initialAspect,
   logicalWidth: initialLogicalWidth,
+  viewportCssW: initialLogicalWidth,
+  viewportCssH: LOGICAL_HEIGHT,
   renderScale: initialProfile.renderScale,
   activeDrawDistance: initialProfile.drawDistance,
   activeQualityTier: initialTier,
@@ -249,20 +293,23 @@ export const state = {
   frameCounter: 0,
   fpsValue: 60,
 
-  // Автоматический микро-скейлер эффектов для профилей Low/Medium/High (полностью отключён на Ultra)
+  // Автоматический микро-скейлер эффектов (управляется также опцией autoScaleEnabled в тестовых настройках)
   fxQualityScale: 1.0,
   lowFpsDuration: 0,
   highFpsDuration: 0,
 
-  // Пользовательские настройки (язык, профиль графики, эффекты, покрытие трассы и звук)
+  // Пользовательские настройки (на старте синхронизированы с выбранным профилем устройства)
   settings: {
     language: GAME_CONFIG.settings.language,
     graphicsQuality: initialTier,
-    particlesEnabled: GAME_CONFIG.settings.particlesEnabled,
-    lightStyle: GAME_CONFIG.settings.lightStyle,
-    roadSurface: GAME_CONFIG.settings.roadSurface,
+    particlesEnabled: initialPreset.defaultParticles !== undefined
+      ? initialPreset.defaultParticles
+      : GAME_CONFIG.settings.particlesEnabled,
+    lightStyle: initialPreset.defaultLightStyle || GAME_CONFIG.settings.lightStyle,
+    roadSurface: initialPreset.defaultRoadSurface || GAME_CONFIG.settings.roadSurface,
     soundEnabled: GAME_CONFIG.settings.soundEnabled,
-    showFps: GAME_CONFIG.settings.showFps
+    showFps: GAME_CONFIG.settings.showFps,
+    autoScaleEnabled: GAME_CONFIG.settings.autoScaleEnabled
   },
 
   // Мир и сущности
@@ -274,6 +321,10 @@ export const state = {
   skidMarksList: [],
   prevSkidSample: null,
 
+  // Постоянные коллекции заезда (очищаются на месте без пересоздания объектов)
+  passedCheckpointUids: new Set(),
+  particles: [],
+
   // Постоянные рекорды и кэш миникарты
   bestScore: 0,
   bestLapRecordKmh: null,
@@ -284,7 +335,7 @@ export const state = {
   playerScreenAnchors: createPlayerScreenAnchors(initialLogicalWidth),
 
   // Поля текущего заезда
-  ...createInitialRunState(),
+  ...createInitialRunFields(),
 
   // Состояние ввода
   input: {
@@ -299,10 +350,81 @@ export const state = {
 };
 
 /**
+ * Возвращает объект частицы обратно в пул за O(1)
+ */
+export function recycleParticle(p) {
+  if (!p || p._inPool) return;
+  p.life = 0;
+  p._inPool = true;
+  if (_freeParticleCount < PARTICLE_POOL_CAPACITY) {
+    _freeParticles[_freeParticleCount++] = p;
+  }
+}
+
+/**
+ * Мгновенно очищает все активные частицы и возвращает их слоты в пул (0 аллокаций)
+ */
+export function clearParticles() {
+  const active = state.particles;
+  for (let i = 0; i < active.length; i++) {
+    recycleParticle(active[i]);
+  }
+  active.length = 0;
+}
+
+/**
+ * Резервный сбор завершившихся частиц из пула, если они были отброшены без вызова recycleParticle
+ */
+function reclaimDeadPoolParticles() {
+  for (let i = 0; i < PARTICLE_POOL_CAPACITY; i++) {
+    const slot = _particlePool[i];
+    if (!slot._inPool && slot.life <= 0 && _freeParticleCount < PARTICLE_POOL_CAPACITY) {
+      slot._inPool = true;
+      _freeParticles[_freeParticleCount++] = slot;
+    }
+  }
+}
+
+/**
+ * Выдаёт свободный мономорфный слот частицы из пула без выделения памяти в куче
+ */
+function acquireParticleSlot() {
+  if (_freeParticleCount <= 0) {
+    reclaimDeadPoolParticles();
+    if (_freeParticleCount <= 0) return null;
+  }
+  const slot = _freeParticles[--_freeParticleCount];
+  slot._inPool = false;
+  return slot;
+}
+
+/**
+ * Применяет рекомендуемые параметры сопутствующих эффектов (отражения, мягкий свет, частицы)
+ * при ручном переключении пресета качества графики в меню настроек.
+ */
+export function applyQualityPresetDefaults(tier) {
+  const preset = QUALITY_PRESETS[tier];
+  if (!preset) return;
+
+  if (preset.defaultRoadSurface === 'dry' || preset.defaultRoadSurface === 'wet') {
+    state.settings.roadSurface = preset.defaultRoadSurface;
+  }
+  if (preset.defaultLightStyle === 'hard' || preset.defaultLightStyle === 'soft') {
+    state.settings.lightStyle = preset.defaultLightStyle;
+  }
+  if (typeof preset.defaultParticles === 'boolean') {
+    state.settings.particlesEnabled = preset.defaultParticles;
+    if (!state.settings.particlesEnabled) {
+      clearParticles();
+    }
+  }
+}
+
+/**
  * Пересчитывает активный профиль рендера на месте (0 аллокаций) на основе выбранного пресета
- * и коэффициента fxQualityScale. Для пресета 'ultra' (disableAutoScale: true) авто-ухудшение
- * полностью отключено: фиксируются 100% разрешение, 300 сегментов дальности и нулевой средний LOD.
- * Возвращает true, если изменился масштаб буфера канваса renderScale (требует resize буфера).
+ * и коэффициента fxQualityScale. Если включён пресет 'ultra' ИЛИ авто-скейлер отключён в тестовых настройках
+ * (autoScaleEnabled === false), все параметры фиксируются строго на паспортных значениях пресета.
+ * Возвращает true, если изменился целевой масштаб буфера канваса renderScale.
  */
 export function syncRenderProfile() {
   const setting = state.settings.graphicsQuality;
@@ -311,26 +433,26 @@ export function syncRenderProfile() {
   const p = state.renderProfile;
   const prevScale = state.renderScale;
 
-  const isLockedMax = Boolean(preset.disableAutoScale);
-  if (isLockedMax) {
+  const isAutoScaleDisabled = Boolean(preset.disableAutoScale) || !state.settings.autoScaleEnabled;
+  if (isAutoScaleDisabled) {
     state.fxQualityScale = 1.0;
     state.lowFpsDuration = 0;
     state.highFpsDuration = 0;
   }
 
-  const fx = isLockedMax
+  const fx = isAutoScaleDisabled
     ? 1.0
     : MathUtil.clamp(state.fxQualityScale || 1.0, SYNTHWAVE_CONFIG.autoScaleMinQuality, 1.0);
-  const deficit = isLockedMax
+  const deficit = isAutoScaleDisabled
     ? 0
     : Math.max(0, 1.0 - fx) / Math.max(0.05, 1.0 - SYNTHWAVE_CONFIG.autoScaleMinQuality);
 
   let quantizedScale = preset.renderScale;
   let activeDrawDist = preset.drawDistance;
 
-  if (!isLockedMax && deficit > 0) {
-    const rawScale = preset.renderScale - deficit * (preset.renderScale - SYNTHWAVE_CONFIG.autoScaleMinRenderScale) * 0.55;
-    // Квантование шагом 0.05 исключает постоянное пересоздание бэкбуфера канваса при мелких колебаниях FPS
+  if (!isAutoScaleDisabled && deficit > 0) {
+    const rawScale = preset.renderScale - deficit * (preset.renderScale - SYNTHWAVE_CONFIG.autoScaleMinRenderScale) * 0.65;
+    // Квантование шагом 0.05 исключает дробное дрожание масштаба при мелких колебаниях FPS
     quantizedScale = MathUtil.clamp(
       Math.round(rawScale * 20) / 20,
       SYNTHWAVE_CONFIG.autoScaleMinRenderScale,
@@ -338,7 +460,7 @@ export function syncRenderProfile() {
     );
 
     const rawDrawDist = Math.round(
-      preset.drawDistance - deficit * (preset.drawDistance - SYNTHWAVE_CONFIG.autoScaleMinDrawDistance) * 0.45
+      preset.drawDistance - deficit * (preset.drawDistance - SYNTHWAVE_CONFIG.autoScaleMinDrawDistance) * 0.55
     );
     activeDrawDist = MathUtil.clamp(
       rawDrawDist,
@@ -354,28 +476,55 @@ export function syncRenderProfile() {
   p.tier = tier;
   p.renderScale = quantizedScale;
   p.drawDistance = activeDrawDist;
-  p.roadMergeMinSlicePx = isLockedMax
+  p.roadMergeMinSlicePx = isAutoScaleDisabled
     ? preset.roadMergeMinSlicePx
-    : (preset.roadMergeMinSlicePx > 0 ? preset.roadMergeMinSlicePx + deficit * 0.35 : 0);
-  p.roadDetailMaxDist = isLockedMax
+    : (preset.roadMergeMinSlicePx > 0 ? preset.roadMergeMinSlicePx + deficit * 0.55 : 0);
+  p.roadDetailMaxDist = isAutoScaleDisabled
     ? preset.roadDetailMaxDist
-    : Math.max(36, Math.round(preset.roadDetailMaxDist * (0.72 + 0.28 * fx)));
-  p.enableGrooves = preset.enableGrooves && (isLockedMax || fx >= 0.65);
-  p.enableNeonGrid = preset.enableNeonGrid;
-  p.enableCoastalFoam = preset.enableCoastalFoam && (isLockedMax || fx >= 0.60);
-  p.enableCameraRoll = preset.enableCameraRoll && (isLockedMax || fx >= 0.85);
-  p.enableAnamorphic = preset.enableAnamorphic && (isLockedMax || fx >= 0.65);
-  p.enableBodyLightSweep = preset.enableBodyLightSweep && (isLockedMax || fx >= 0.65);
-  p.enableSoftShadows = preset.enableSoftShadows && (isLockedMax || fx >= 0.80);
-  p.carSilhouetteLodW = isLockedMax ? preset.carSilhouetteLodW : (preset.carSilhouetteLodW + deficit * 4.0);
-  p.carMidLodW = (isLockedMax || preset.carMidLodW <= 0) ? 0 : (preset.carMidLodW + deficit * 6.0);
-  p.buildingDetailMinSpanPx = isLockedMax ? preset.buildingDetailMinSpanPx : (preset.buildingDetailMinSpanPx + deficit * 4.0);
-  p.oceanWaveMult = isLockedMax ? preset.oceanWaveMult : MathUtil.clamp(preset.oceanWaveMult * (0.55 + 0.45 * fx), 0.25, 1.0);
-  p.maxParticles = isLockedMax ? preset.maxParticles : Math.max(36, Math.round(preset.maxParticles * (0.65 + 0.35 * fx)));
+    : Math.max(28, Math.round(preset.roadDetailMaxDist * (0.68 + 0.32 * fx)));
+  p.enableGrooves = preset.enableGrooves && (isAutoScaleDisabled || fx >= 0.65);
+  p.enableNeonGrid = preset.enableNeonGrid && (isAutoScaleDisabled || fx >= 0.55);
+  p.enableCoastalFoam = preset.enableCoastalFoam && (isAutoScaleDisabled || fx >= 0.60);
+  p.enableCameraRoll = preset.enableCameraRoll && (isAutoScaleDisabled || fx >= 0.85);
+  p.enableAnamorphic = preset.enableAnamorphic && (isAutoScaleDisabled || fx >= 0.65);
+  p.enableBodyLightSweep = preset.enableBodyLightSweep && (isAutoScaleDisabled || fx >= 0.65);
+  p.enableSoftShadows = preset.enableSoftShadows && (isAutoScaleDisabled || fx >= 0.80);
+  p.enableRoadHeadlights = Boolean(preset.enableRoadHeadlights) && (isAutoScaleDisabled || fx >= 0.55);
+  p.fastCarWheels = Boolean(preset.fastCarWheels) || (!isAutoScaleDisabled && fx < 0.75);
+  p.carSilhouetteLodW = isAutoScaleDisabled
+    ? preset.carSilhouetteLodW
+    : (preset.carSilhouetteLodW + deficit * 6.0);
+  p.carMidLodW = preset.carMidLodW <= 0
+    ? 0
+    : (isAutoScaleDisabled ? preset.carMidLodW : (preset.carMidLodW + deficit * 8.0));
+  p.buildingDetailMinSpanPx = isAutoScaleDisabled
+    ? preset.buildingDetailMinSpanPx
+    : (preset.buildingDetailMinSpanPx + deficit * 5.0);
+  p.oceanWaveMult = isAutoScaleDisabled
+    ? preset.oceanWaveMult
+    : MathUtil.clamp(preset.oceanWaveMult * (0.50 + 0.50 * fx), 0.20, 1.0);
+  p.maxParticles = isAutoScaleDisabled
+    ? preset.maxParticles
+    : Math.max(24, Math.round(preset.maxParticles * (0.55 + 0.45 * fx)));
+
+  const baseInitTraffic = preset.initialTrafficCount || GAME_CONFIG.traffic.initialCount;
+  const baseMaxTraffic = preset.maxTrafficCount || GAME_CONFIG.traffic.maxCount;
+  const baseMaxSkid = preset.maxSkidMarks || GAME_CONFIG.playerVisuals.maxSkidMarks;
+
+  p.initialTrafficCount = baseInitTraffic;
+  p.maxTrafficCount = isAutoScaleDisabled
+    ? baseMaxTraffic
+    : Math.max(22, Math.round(baseMaxTraffic * (1 - deficit * 0.25)));
+  p.maxSkidMarks = isAutoScaleDisabled
+    ? baseMaxSkid
+    : Math.max(120, Math.round(baseMaxSkid * (0.60 + 0.40 * fx)));
   p.hudUpdateIntervalMs = preset.hudUpdateIntervalMs;
-  p.disableAutoScale = isLockedMax;
+  p.disableAutoScale = isAutoScaleDisabled;
 
   if (state.particles.length > p.maxParticles) {
+    for (let i = p.maxParticles; i < state.particles.length; i++) {
+      recycleParticle(state.particles[i]);
+    }
     state.particles.length = p.maxParticles;
   }
 
@@ -446,9 +595,9 @@ export function loadSettings() {
         if (VALID_QUALITY_SETTINGS[parsed.graphicsQuality]) {
           state.settings.graphicsQuality = parsed.graphicsQuality;
         } else if (parsed.graphicsQuality === 'auto') {
-          // Мягкая миграция прежней настройки 'auto' на стартовый профиль устройства
           state.settings.graphicsQuality = detectDefaultQualityTier();
         }
+        applyQualityPresetDefaults(state.settings.graphicsQuality);
       }
       if (typeof parsed.particlesEnabled === 'boolean') {
         state.settings.particlesEnabled = parsed.particlesEnabled;
@@ -464,6 +613,9 @@ export function loadSettings() {
       }
       if (typeof parsed.showFps === 'boolean') {
         state.settings.showFps = parsed.showFps;
+      }
+      if (typeof parsed.autoScaleEnabled === 'boolean') {
+        state.settings.autoScaleEnabled = parsed.autoScaleEnabled;
       }
     }
   } catch (e) {}
@@ -498,14 +650,12 @@ export function isOncomingBonusActive() {
   if (state.gameMode !== 'oncoming') return false;
   if (state.playerX >= -0.06 || Math.abs(state.playerX) > OFF_ROAD_THRESHOLD_X) return false;
 
-  // Порог бонуса масштабируется от текущего лимита скорости, чтобы на повреждённой машине в «Легко» бонус оставался доступен
   const currentMaxSpeed = MAX_SPEED * (getCurrentMaxAllowedKmh() / BASE_MAX_KMH);
   return currentMaxSpeed > 0 && state.speed > currentMaxSpeed * 0.45;
 }
 
 /**
  * Экранная X-координата закатного солнца, жёстко синхронизированная со звёздным небом (skyOffset * 0.5).
- * Движется строго монотонно в направлении параллакса без разворота на длинных дугах.
  */
 export function getSunX() {
   const span = state.logicalWidth + SUN_HORIZON_MARGIN_PX * 2;
@@ -544,17 +694,31 @@ export function resetPlayerScreenAnchors() {
   Object.assign(state.playerScreenAnchors, createPlayerScreenAnchors(state.logicalWidth));
 }
 
+/**
+ * Очищает тормозные следы на месте без создания сотен пустых массивов на сегментах
+ */
 export function clearSkidMarks() {
-  state.skidMarksList = [];
-  state.prevSkidSample = null;
-  for (let i = 0; i < state.segments.length; i++) {
-    state.segments[i].skidMarks = [];
+  for (let i = 0; i < state.skidMarksList.length; i++) {
+    const mark = state.skidMarksList[i];
+    if (mark && mark.seg && mark.seg.skidMarks.length > 0) {
+      mark.seg.skidMarks.length = 0;
+    }
   }
+  for (let i = 0; i < state.segments.length; i++) {
+    if (state.segments[i].skidMarks.length > 0) {
+      state.segments[i].skidMarks.length = 0;
+    }
+  }
+  state.skidMarksList.length = 0;
+  state.prevSkidSample = null;
   for (let i = 0; i < state.rivals.length; i++) {
     state.rivals[i].prevSkidSample = null;
   }
 }
 
+/**
+ * Спавн частиц с использованием фиксированного Object Pool (0 аллокаций объектов в кадре)
+ */
 export function spawnParticles(
   x,
   y,
@@ -568,32 +732,41 @@ export function spawnParticles(
   expandRate = 0
 ) {
   if (!state.settings.particlesEnabled) return;
-  const maxParticles = state.renderProfile ? state.renderProfile.maxParticles : 260;
+  const maxParticles = state.renderProfile ? state.renderProfile.maxParticles : PARTICLE_POOL_CAPACITY;
   const available = maxParticles - state.particles.length;
   if (available <= 0) return;
 
   const spawnCount = Math.min(count, available);
+  const sMin = sizeRange[0];
+  const sSpan = sizeRange[1] - sMin;
+  const lMin = lifeRange[0];
+  const lSpan = lifeRange[1] - lMin;
+
   for (let i = 0; i < spawnCount; i++) {
-    const life = lifeRange[0] + Math.random() * (lifeRange[1] - lifeRange[0]);
-    state.particles.push({
-      x: x + (Math.random() - 0.5) * 18,
-      y: y + (Math.random() - 0.5) * 8,
-      vx: (Math.random() - 0.5) * vxSpread,
-      vy: -vyBase * (0.45 + Math.random() * 0.75),
-      size: sizeRange[0] + Math.random() * (sizeRange[1] - sizeRange[0]),
-      life: life,
-      // maxLife равен фактическому времени жизни частицы, чтобы затухание прозрачности всегда шло от 1.0 до 0.0
-      maxLife: life,
-      color: color,
-      gravity: gravity,
-      expandRate: expandRate,
-      isHood: false
-    });
+    const slot = acquireParticleSlot();
+    if (!slot) break;
+
+    const life = lMin + Math.random() * lSpan;
+    slot.x = x + (Math.random() - 0.5) * 18;
+    slot.y = y + (Math.random() - 0.5) * 8;
+    slot.vx = (Math.random() - 0.5) * vxSpread;
+    slot.vy = -vyBase * (0.45 + Math.random() * 0.75);
+    slot.size = sMin + Math.random() * sSpan;
+    slot.life = life;
+    slot.maxLife = life;
+    slot.color = color;
+    slot.gravity = gravity;
+    slot.expandRate = expandRate;
+    slot.isHood = false;
+
+    state.particles.push(slot);
   }
 }
 
 export function resetRunState() {
-  Object.assign(state, createInitialRunState());
+  Object.assign(state, createInitialRunFields());
+  state.passedCheckpointUids.clear();
+  clearParticles();
   resetPlayerScreenAnchors();
   clearSkidMarks();
 }

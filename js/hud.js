@@ -18,7 +18,7 @@ import {
   isOncomingBonusActive,
   getActiveRenderProfile
 } from './state.js';
-import { getLang, getNumberLocale, t } from './i18n.js';
+import { getLang, t } from './i18n.js';
 
 // Единый стек шрифтов, синхронизированный с css/styles.css
 const UI_FONT = "'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif";
@@ -35,25 +35,33 @@ const reducedMotionQuery =
     ? window.matchMedia('(prefers-reduced-motion: reduce)')
     : null;
 
-// Offscreen-кэши: статичная подложка миникарты, слой игрового HUD и отдельный бейдж счётчика FPS
-let minimapCacheCanvas = null;
-let hudLayerCanvas = null;
-let hudLayerCtx = null;
+// Нативный HiDPI-холст приборной панели (#hudCanvas) и offscreen-кэш статичной подложки миникарты
+let hudOverlayCanvas = null;
+let hudOverlayCtx = null;
+let hudCanvasVisible = true;
 let hudLayerPhysW = 0;
 let hudLayerPhysH = 0;
 let hudLayerForceDirty = true;
 let lastHudRedrawMs = -10000;
+let _hudHasContent = false;
+let _wasPlayingActive = false;
 
-let fpsCacheCanvas = null;
-let fpsCacheCtx = null;
-let fpsCachePhysW = 0;
-let fpsCachePhysH = 0;
+let minimapCacheCanvas = null;
+let _hadMinimapOnCanvas = false;
+const _minimapPrevRect = { px: 0, py: 0, pw: 0, ph: 0 };
+
 let fpsCachedValue = -1;
 let fpsCachedScaleKey = '';
+let _hadFpsOnCanvas = false;
+const _fpsPrevRect = { px: 0, py: 0, pw: 0, ph: 0 };
 
-// Фиксированный пул логических прямоугольников активных виджетов HUD (исключает альфа-блиттинг пустого центра экрана)
+// Кэш ширины текста баннера (исключает повторные вызовы measureText на каждом шаге затухания прозрачности)
+let cachedBannerMeasureKey = '';
+let cachedBannerMeasuredW = 0;
+
+// Фиксированный пул логических прямоугольников текущих виджетов HUD и физических прямоугольников предыдущего кадра
+// для локального clearRect (экономит 85–90% fill-rate очистки offscreen-холста)
 const _hudRects = [
-  { x: 0, y: 0, w: 0, h: 0 },
   { x: 0, y: 0, w: 0, h: 0 },
   { x: 0, y: 0, w: 0, h: 0 },
   { x: 0, y: 0, w: 0, h: 0 },
@@ -61,12 +69,19 @@ const _hudRects = [
 ];
 let _hudRectCount = 0;
 
+const _prevPhysRects = [
+  { px: 0, py: 0, pw: 0, ph: 0 },
+  { px: 0, py: 0, pw: 0, ph: 0 },
+  { px: 0, py: 0, pw: 0, ph: 0 },
+  { px: 0, py: 0, pw: 0, ph: 0 }
+];
+let _prevPhysRectCount = 0;
+
 // Снимок последнего отрисованного состояния HUD (0 аллокаций строк при проверке необходимости перерисовки)
 const _hudSnap = {
   gameMode: '',
   difficulty: '',
   lang: '',
-  tier: '',
   isCompact: false,
   isPaused: false,
   seedId: -1,
@@ -95,6 +110,7 @@ const _hudSnap = {
   heatPct: -1,
   scoreInt: -1,
   timeDec: -1,
+  raceTimeTick: -1,
   finishDec: -1,
   bestLapTime: null
 };
@@ -118,26 +134,117 @@ let cachedDesktopFpsY = 30;
 export function invalidateHudCache() {
   hudLayerForceDirty = true;
   fpsCachedValue = -1;
+  cachedBannerMeasureKey = '';
 }
 
 /**
- * Регистрирует логический прямоугольник активного виджета HUD для быстрого регионального блиттинга
+ * Привязывает (или создаёт при отсутствии в DOM) прозрачный верхний холст #hudCanvas поверх #gameCanvas
+ */
+function ensureHudOverlayCanvas(mainCanvas) {
+  if (hudOverlayCanvas && hudOverlayCanvas.isConnected && hudOverlayCtx) {
+    return true;
+  }
+  if (typeof document === 'undefined') return false;
+
+  let el = document.getElementById('hudCanvas');
+  if (!el && mainCanvas && mainCanvas.parentNode) {
+    el = document.createElement('canvas');
+    el.id = 'hudCanvas';
+    mainCanvas.insertAdjacentElement('afterend', el);
+  }
+  if (!el) return false;
+
+  el.style.position = 'absolute';
+  el.style.inset = '0';
+  el.style.width = '100%';
+  el.style.height = '100%';
+  el.style.pointerEvents = 'none';
+  el.style.zIndex = '6';
+
+  hudOverlayCanvas = el;
+  hudOverlayCtx = el.getContext('2d');
+  hudCanvasVisible = el.style.visibility !== 'hidden';
+  hudLayerPhysW = 0;
+  hudLayerPhysH = 0;
+  return Boolean(hudOverlayCtx);
+}
+
+/**
+ * Скрывает #hudCanvas из дерева композитинга в меню при выключенном счётчике FPS (0 затрат GPU)
+ */
+function setHudCanvasVisible(visible) {
+  if (!hudOverlayCanvas || hudCanvasVisible === visible) return;
+  hudCanvasVisible = visible;
+  hudOverlayCanvas.style.visibility = visible ? 'visible' : 'hidden';
+}
+
+/**
+ * Сверхбыстрое форматирование целых очков с разделителем разрядов без вызовов Intl / toLocaleString
+ */
+function formatScoreInt(n) {
+  const str = String(Math.floor(Math.max(0, n)));
+  const len = str.length;
+  if (len <= 3) return str;
+  const sep = getLang() === 'en' ? ',' : '\u00A0';
+  const firstGroup = len % 3 || 3;
+  let out = str.slice(0, firstGroup);
+  for (let i = firstGroup; i < len; i += 3) {
+    out += sep + str.slice(i, i + 3);
+  }
+  return out;
+}
+
+/**
+ * Регистрирует логический прямоугольник виджета HUD для последующей точечной очистки
  */
 function pushHudRect(x, y, w, h, logicalWidth) {
   if (_hudRectCount >= _hudRects.length) return;
-  const rx = Math.max(0, Math.floor(x));
-  const ry = Math.max(0, Math.floor(y));
-  const rx2 = Math.min(logicalWidth, Math.ceil(x + w));
-  const ry2 = Math.min(LOGICAL_HEIGHT, Math.ceil(y + h));
-  const rw = rx2 - rx;
-  const rh = ry2 - ry;
-  if (rw <= 0 || rh <= 0) return;
-
+  const rx = MathUtil.clamp(x, 0, logicalWidth);
+  const ry = MathUtil.clamp(y, 0, LOGICAL_HEIGHT);
+  const rx2 = MathUtil.clamp(x + w, 0, logicalWidth);
+  const ry2 = MathUtil.clamp(y + h, 0, LOGICAL_HEIGHT);
   const slot = _hudRects[_hudRectCount++];
   slot.x = rx;
   slot.y = ry;
-  slot.w = rw;
-  slot.h = rh;
+  slot.w = Math.max(0, rx2 - rx);
+  slot.h = Math.max(0, ry2 - ry);
+}
+
+/**
+ * Очищает на HiDPI-слое HUD только те физические области, где в прошлом кадре находились виджеты
+ */
+function clearPreviousHudRects(targetCtx, physW, physH) {
+  targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+  if (_prevPhysRectCount === 0) {
+    targetCtx.clearRect(0, 0, physW, physH);
+    _hadMinimapOnCanvas = false;
+    _hadFpsOnCanvas = false;
+    fpsCachedValue = -1;
+    return;
+  }
+  for (let i = 0; i < _prevPhysRectCount; i++) {
+    const r = _prevPhysRects[i];
+    targetCtx.clearRect(r.px, r.py, r.pw, r.ph);
+  }
+}
+
+/**
+ * Сохраняет физические координаты текущих виджетов (с запасом 3px) для точечной очистки на следующем обновлении
+ */
+function snapshotHudPhysRects(scaleX, scaleY, physW, physH) {
+  _prevPhysRectCount = _hudRectCount;
+  for (let i = 0; i < _hudRectCount; i++) {
+    const src = _hudRects[i];
+    const dst = _prevPhysRects[i];
+    const px = Math.max(0, Math.floor(src.x * scaleX) - 3);
+    const py = Math.max(0, Math.floor(src.y * scaleY) - 3);
+    const px2 = Math.min(physW, Math.ceil((src.x + src.w) * scaleX) + 3);
+    const py2 = Math.min(physH, Math.ceil((src.y + src.h) * scaleY) + 3);
+    dst.px = px;
+    dst.py = py;
+    dst.pw = Math.max(0, px2 - px);
+    dst.ph = Math.max(0, py2 - py);
+  }
 }
 
 /**
@@ -160,7 +267,7 @@ function traceChamferRect(ctx, x, y, w, h, cut) {
 /**
  * Общий хелпер отрисовки аркадной HUD-плашки со срезанными углами и двойной неоновой обводкой
  */
-function drawHudCard(ctx, x, y, w, h, chamfer, fillColor, strokeColor = null, lineWidth = 1.5, skipInnerBorder = false) {
+function drawHudCard(ctx, x, y, w, h, chamfer, fillColor, strokeColor = null, lineWidth = 1.5) {
   const c = Math.max(2, Math.min(chamfer, w * 0.36, h * 0.36));
 
   traceChamferRect(ctx, x, y, w, h, c);
@@ -174,8 +281,7 @@ function drawHudCard(ctx, x, y, w, h, chamfer, fillColor, strokeColor = null, li
     ctx.lineWidth = lineWidth;
     ctx.stroke();
 
-    // Вторая тонкая внутренняя неоновая рамка для крупных панелей (пропускается на Low для экономии прохода)
-    if (!skipInnerBorder && w >= 54 && h >= 28) {
+    if (w >= 54 && h >= 28) {
       const inset = 3;
       traceChamferRect(ctx, x + inset, y + inset, w - inset * 2, h - inset * 2, Math.max(1.5, c - 2));
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
@@ -197,54 +303,55 @@ function traceSlantedBlock(ctx, x, y, w, h, skewPx) {
 }
 
 /**
- * Рисует одиночный наклонный параллелограмм-сегмент
+ * Заливка одиночного наклонного параллелограмма заданным цветом
  */
-function fillSlantedBlock(ctx, x, y, w, h, skewPx, color) {
-  ctx.fillStyle = color;
+function fillSlantedBlock(ctx, x, y, w, h, skewPx, fillColor) {
+  ctx.fillStyle = fillColor;
   ctx.beginPath();
   traceSlantedBlock(ctx, x, y, w, h, skewPx);
   ctx.fill();
 }
 
 /**
- * Кэшированный двухцветный хромированный градиент в локальных координатах текста (базовая линия y = 0)
+ * Возвращает закэшированный вертикальный хромированный градиент для крупных наклонных цифр HUD
+ * в локальных координатах глифа [-fontPx * 0.82 .. 2].
  */
-function getChromeTextGradient(ctx, fontPx, theme) {
+function getChromeTextGradient(ctx, fontPx, theme = 'chrome') {
   if (chromeGradCtx !== ctx) {
-    chromeGradCache.clear();
     chromeGradCtx = ctx;
+    chromeGradCache.clear();
   }
 
-  const key = `${theme}_${fontPx}`;
+  const sizePx = Math.round(fontPx);
+  const key = `${theme}_${sizePx}`;
   const cached = chromeGradCache.get(key);
   if (cached) return cached;
 
-  const topY = -fontPx * 0.78;
-  const botY = fontPx * 0.06;
-  const grad = ctx.createLinearGradient(0, topY, 0, botY);
-
-  if (theme === 'chrome') {
+  const grad = ctx.createLinearGradient(0, -sizePx * 0.82, 0, 2);
+  if (theme === 'gold') {
     grad.addColorStop(0.00, '#ffffff');
-    grad.addColorStop(0.38, '#80f4ff');
-    grad.addColorStop(0.72, '#ff5ca8');
-    grad.addColorStop(1.00, '#ffbe0b');
-  } else if (theme === 'gold') {
+    grad.addColorStop(0.38, '#fff3b0');
+    grad.addColorStop(0.72, '#ffbe0b');
+    grad.addColorStop(1.00, '#ff7b00');
+  } else if (theme === 'cyan') {
     grad.addColorStop(0.00, '#ffffff');
-    grad.addColorStop(0.40, '#fff3b0');
-    grad.addColorStop(0.76, '#ffbe0b');
-    grad.addColorStop(1.00, '#ff5c00');
+    grad.addColorStop(0.42, '#90f8ff');
+    grad.addColorStop(0.78, '#00f0ff');
+    grad.addColorStop(1.00, '#0096c7');
   } else if (theme === 'green') {
     grad.addColorStop(0.00, '#ffffff');
-    grad.addColorStop(0.42, '#b9ff9e');
-    grad.addColorStop(1.00, '#39ff14');
+    grad.addColorStop(0.42, '#b8ff9e');
+    grad.addColorStop(0.78, '#39ff14');
+    grad.addColorStop(1.00, '#1b8a08');
   } else if (theme === 'reverse') {
     grad.addColorStop(0.00, '#ffffff');
-    grad.addColorStop(0.55, '#d6f8ff');
-    grad.addColorStop(1.00, '#90e0ef');
+    grad.addColorStop(0.55, '#e2e8f0');
+    grad.addColorStop(1.00, '#94a3b8');
   } else {
     grad.addColorStop(0.00, '#ffffff');
-    grad.addColorStop(0.48, '#b8f8ff');
-    grad.addColorStop(1.00, '#00e5ff');
+    grad.addColorStop(0.45, '#e0faff');
+    grad.addColorStop(0.54, '#ff7ab8');
+    grad.addColorStop(1.00, '#ffe066');
   }
 
   if (chromeGradCache.size >= MAX_CHROME_GRADIENTS) {
@@ -255,7 +362,7 @@ function getChromeTextGradient(ctx, fontPx, theme) {
 }
 
 /**
- * Отрисовка крупных аркадных цифр с матричным наклоном (-0.14) и хромированной заливкой
+ * Отрисовка крупных аркадных цифр с матричным наклоном (-0.14) и закэшированным хромированным градиентом
  */
 function drawChromeSkewText(ctx, text, x, y, fontPx, align = 'left', theme = 'chrome') {
   ctx.save();
@@ -264,7 +371,6 @@ function drawChromeSkewText(ctx, text, x, y, fontPx, align = 'left', theme = 'ch
   ctx.textAlign = align;
   ctx.textBaseline = 'alphabetic';
 
-  // Контрастная ретро-тень для мгновенной читаемости на фоне неоновой дороги
   ctx.fillStyle = '#18032e';
   ctx.fillText(text, 2.2, 2.4);
 
@@ -274,7 +380,7 @@ function drawChromeSkewText(ctx, text, x, y, fontPx, align = 'left', theme = 'ch
 }
 
 /**
- * Пакетная отрисовка сегментированной шкалы температуры и перегрева двигателя (2..4 draw calls вместо 14)
+ * Пакетная отрисовка сегментированной шкалы температуры и перегрева двигателя
  */
 function drawEngineHeatMeter(ctx, x, textY, barY, width) {
   ctx.fillStyle = state.isOverheated ? '#ff2a85' : '#00f0ff';
@@ -294,7 +400,6 @@ function drawEngineHeatMeter(ctx, x, textY, barY, width) {
   const heatRatio = MathUtil.clamp(state.engineHeat / 100, 0, 1);
   const litSegs = Math.round(heatRatio * segCount);
 
-  // Неактивные деления (1 пакетный вызов)
   if (litSegs < segCount) {
     ctx.fillStyle = 'rgba(255, 255, 255, 0.13)';
     ctx.beginPath();
@@ -316,7 +421,6 @@ function drawEngineHeatMeter(ctx, x, textY, barY, width) {
     return;
   }
 
-  // Нормальная зона (0..7)
   const cyanEnd = Math.min(litSegs, segCount - 6);
   if (cyanEnd > 0) {
     ctx.fillStyle = '#00f0ff';
@@ -327,7 +431,6 @@ function drawEngineHeatMeter(ctx, x, textY, barY, width) {
     ctx.fill();
   }
 
-  // Предупредительная зона (8..10)
   const amberEnd = Math.min(litSegs, segCount - 3);
   if (amberEnd > cyanEnd) {
     ctx.fillStyle = '#ffbe0b';
@@ -338,7 +441,6 @@ function drawEngineHeatMeter(ctx, x, textY, barY, width) {
     ctx.fill();
   }
 
-  // Критическая зона (11..13)
   if (litSegs > amberEnd) {
     ctx.fillStyle = '#ff2a85';
     ctx.beginPath();
@@ -350,7 +452,7 @@ function drawEngineHeatMeter(ctx, x, textY, barY, width) {
 }
 
 /**
- * Векторная иконка Check Engine (ISO 7000 / MIL), как на приборной панели реального автомобиля
+ * Векторная иконка Check Engine (ISO 7000 / MIL)
  */
 function drawCheckEngineIcon(ctx, cx, cy, scale, isLit) {
   ctx.save();
@@ -366,7 +468,6 @@ function drawCheckEngineIcon(ctx, cx, cy, scale, isLit) {
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  // Основной силуэт блока двигателя с поддоном и задним фланцем
   ctx.beginPath();
   ctx.moveTo(-7.8, -3.0);
   ctx.lineTo(-5.8, -4.0);
@@ -389,7 +490,6 @@ function drawCheckEngineIcon(ctx, cx, cy, scale, isLit) {
   ctx.fill();
   ctx.stroke();
 
-  // Верхняя крышка (клапанная крышка / горловина) и передняя планка вентилятора слева
   ctx.beginPath();
   ctx.moveTo(-4.6, -6.2);
   ctx.lineTo(2.4, -6.2);
@@ -426,14 +526,14 @@ function getInterpolatedMapPose(worldZ) {
 }
 
 /**
- * Однократная отрисовка статической подложки и плавного контура кольцевой трассы в offscreen-канвас
+ * Однократная отрисовка статической подложки и плавного контура кольцевой трассы в физическом HiDPI-разрешении
  */
-function buildCircuitMinimapCache(boxSize, isCompact) {
+function buildCircuitMinimapCache(boxSize, isCompact, cachePhysW, cachePhysH) {
   if (!minimapCacheCanvas) {
     minimapCacheCanvas = document.createElement('canvas');
   }
-  minimapCacheCanvas.width = boxSize;
-  minimapCacheCanvas.height = boxSize;
+  minimapCacheCanvas.width = cachePhysW;
+  minimapCacheCanvas.height = cachePhysH;
   const mctx = minimapCacheCanvas.getContext('2d');
   if (!mctx) return;
 
@@ -443,12 +543,12 @@ function buildCircuitMinimapCache(boxSize, isCompact) {
   const offsetX = pad;
   const offsetY = pad - 3;
 
-  mctx.clearRect(0, 0, boxSize, boxSize);
+  mctx.setTransform(1, 0, 0, 1, 0, 0);
+  mctx.clearRect(0, 0, cachePhysW, cachePhysH);
+  mctx.setTransform(cachePhysW / boxSize, 0, 0, cachePhysH / boxSize, 0, 0);
 
-  // Отступ 1px по периметру предотвращает обрезку внешней половины обводки границами offscreen-канваса
   drawHudCard(mctx, 1, 1, boxSize - 2, boxSize - 2, 10, 'rgba(13, 2, 33, 0.82)', 'rgba(57, 255, 20, 0.60)', 1.5);
 
-  // Неоновая подложка контура трассы
   mctx.strokeStyle = 'rgba(255, 42, 133, 0.48)';
   mctx.lineWidth = isCompact ? 6 : 7;
   mctx.lineJoin = 'round';
@@ -464,12 +564,10 @@ function buildCircuitMinimapCache(boxSize, isCompact) {
   mctx.closePath();
   mctx.stroke();
 
-  // Базовая линия трека одним замкнутым проходом (без узелков на стыках отдельных сегментов)
   mctx.strokeStyle = '#00f0ff';
   mctx.lineWidth = isCompact ? 2.8 : 3.2;
   mctx.stroke();
 
-  // Объединённые непрерывные дуги крутых поворотов поверх базовой линии
   mctx.strokeStyle = '#ffbe0b';
   mctx.beginPath();
   let inSharpArc = false;
@@ -488,7 +586,6 @@ function buildCircuitMinimapCache(boxSize, isCompact) {
   }
   mctx.stroke();
 
-  // Маркер линии старта / финиша
   const startSeg = segments[0];
   const sx = offsetX + startSeg.mapX * mapSize;
   const sy = offsetY + startSeg.mapY * mapSize;
@@ -508,9 +605,10 @@ function buildCircuitMinimapCache(boxSize, isCompact) {
 }
 
 /**
- * Отрисовка миникарты и маркеров гонщиков в кольцевом режиме (левый нижний угол)
+ * Отрисовка миникарты и динамических маркеров гонщиков в нативном разрешении #hudCanvas.
+ * Очищает и обновляет только свой компактный квадрат в левом нижнем углу, не затрагивая плашки HUD.
  */
-function renderCircuitMinimap(ctx, logicalWidth, isCompact) {
+function renderCircuitMinimapDirect(targetCtx, isCompact, scaleX, scaleY, physW, physH) {
   if (state.gameMode !== 'circuit' || !state.segments.length) return;
 
   const boxSize = isCompact ? 126 : 152;
@@ -521,62 +619,78 @@ function renderCircuitMinimap(ctx, logicalWidth, isCompact) {
   const offsetX = boxX + pad;
   const offsetY = boxY + pad - 3;
 
-  const cacheKey = `${state.circuitSeedId}_${boxSize}_${getLang()}`;
+  const cachePhysW = Math.max(64, Math.round(boxSize * scaleX));
+  const cachePhysH = Math.max(64, Math.round(boxSize * scaleY));
+  const cacheKey = `${state.circuitSeedId}_${cachePhysW}_${cachePhysH}_${isCompact ? 1 : 0}_${getLang()}`;
   if (!minimapCacheCanvas || state.minimapCacheKey !== cacheKey) {
-    buildCircuitMinimapCache(boxSize, isCompact);
+    buildCircuitMinimapCache(boxSize, isCompact, cachePhysW, cachePhysH);
     state.minimapCacheKey = cacheKey;
   }
 
-  ctx.save();
+  const px = Math.max(0, Math.floor((boxX - 2) * scaleX));
+  const py = Math.max(0, Math.floor((boxY - 2) * scaleY));
+  const pw = Math.min(physW - px, Math.ceil((boxSize + 4) * scaleX));
+  const ph = Math.min(physH - py, Math.ceil((boxSize + 4) * scaleY));
+
+  targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+  if (_hadMinimapOnCanvas) {
+    targetCtx.clearRect(_minimapPrevRect.px, _minimapPrevRect.py, _minimapPrevRect.pw, _minimapPrevRect.ph);
+  }
+  targetCtx.clearRect(px, py, pw, ph);
+  _minimapPrevRect.px = px;
+  _minimapPrevRect.py = py;
+  _minimapPrevRect.pw = pw;
+  _minimapPrevRect.ph = ph;
+  _hadMinimapOnCanvas = true;
+
   if (minimapCacheCanvas) {
-    ctx.drawImage(minimapCacheCanvas, boxX, boxY);
+    targetCtx.drawImage(minimapCacheCanvas, Math.round(boxX * scaleX), Math.round(boxY * scaleY));
   }
 
-  for (let i = 0; i < state.rivals.length; i++) {
-    const r = state.rivals[i];
+  targetCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+
+  const rivals = state.rivals;
+  targetCtx.strokeStyle = '#090218';
+  targetCtx.lineWidth = 1;
+  for (let i = 0; i < rivals.length; i++) {
+    const r = rivals[i];
     const rPose = getInterpolatedMapPose(r.z);
     if (!rPose) continue;
     const rx = offsetX + rPose.mapX * mapSize;
     const ry = offsetY + rPose.mapY * mapSize;
-    ctx.fillStyle = r.primary;
-    ctx.beginPath();
-    ctx.arc(rx, ry, 3.0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#090218';
-    ctx.lineWidth = 1;
-    ctx.stroke();
+    targetCtx.fillStyle = r.primary;
+    targetCtx.beginPath();
+    targetCtx.arc(rx, ry, 3.0, 0, Math.PI * 2);
+    targetCtx.fill();
+    targetCtx.stroke();
   }
 
   const pPose = getInterpolatedMapPose(getPlayerWorldZ());
   if (pPose) {
-    const px = offsetX + pPose.mapX * mapSize;
-    const py = offsetY + pPose.mapY * mapSize;
-    ctx.save();
-    ctx.translate(px, py);
-    ctx.rotate(pPose.mapHeading);
-    ctx.fillStyle = '#ffffff';
-    ctx.strokeStyle = '#ff2a85';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.moveTo(6.0, 0);
-    ctx.lineTo(-4.2, -4.2);
-    ctx.lineTo(-2.4, 0);
-    ctx.lineTo(-4.2, 4.2);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
-  }
+    const posX = offsetX + pPose.mapX * mapSize;
+    const posY = offsetY + pPose.mapY * mapSize;
+    const cosH = Math.cos(pPose.mapHeading);
+    const sinH = Math.sin(pPose.mapHeading);
 
-  ctx.restore();
-  pushHudRect(boxX - 4, boxY - 4, boxSize + 8, boxSize + 8, logicalWidth);
+    // Аналитический поворот вершин стрелки игрока без накладных расходов ctx.save/translate/rotate/restore
+    targetCtx.fillStyle = '#ffffff';
+    targetCtx.strokeStyle = '#ff2a85';
+    targetCtx.lineWidth = 1.6;
+    targetCtx.beginPath();
+    targetCtx.moveTo(posX + 6.0 * cosH, posY + 6.0 * sinH);
+    targetCtx.lineTo(posX - 4.2 * cosH + 4.2 * sinH, posY - 4.2 * sinH - 4.2 * cosH);
+    targetCtx.lineTo(posX - 2.4 * cosH, posY - 2.4 * sinH);
+    targetCtx.lineTo(posX - 4.2 * cosH - 4.2 * sinH, posY - 4.2 * sinH + 4.2 * cosH);
+    targetCtx.closePath();
+    targetCtx.fill();
+    targetCtx.stroke();
+  }
 }
 
 /**
- * Компактный кэшированный счётчик кадров (FPS): перерисовывается только при смене числа FPS (≤ 4 раза/сек)
- * и выводится на экран за 1 выровненный по пикселям drawImage.
+ * Компактный счётчик кадров (FPS) на HiDPI-холсте: перерисовывается только при смене значения FPS (≤ 4 раза/сек)
  */
-function renderFpsCounter(ctx, mainCanvas, scaleX, scaleY) {
+function renderFpsCounter(targetCtx, mainCanvas, scaleX, scaleY, physW, physH) {
   if (!state.settings.showFps) return;
 
   const fps = Math.max(0, state.fpsValue || 0);
@@ -590,8 +704,8 @@ function renderFpsCounter(ctx, mainCanvas, scaleX, scaleY) {
     if (!desktopMuteBtnEl && typeof document !== 'undefined') {
       desktopMuteBtnEl = document.getElementById('desktop-mute-btn');
     }
-    const cssW = (mainCanvas && mainCanvas.clientWidth) || state.logicalWidth;
-    const cssH = (mainCanvas && mainCanvas.clientHeight) || LOGICAL_HEIGHT;
+    const cssW = state.viewportCssW || (mainCanvas && mainCanvas.clientWidth) || state.logicalWidth;
+    const cssH = state.viewportCssH || (mainCanvas && mainCanvas.clientHeight) || LOGICAL_HEIGHT;
     const btnW = desktopMuteBtnEl ? desktopMuteBtnEl.offsetWidth : 0;
     const btnH = desktopMuteBtnEl ? desktopMuteBtnEl.offsetHeight : 0;
     const layoutKey = `${cssW}_${cssH}_${state.logicalWidth}_${btnW}_${btnH}`;
@@ -614,74 +728,50 @@ function renderFpsCounter(ctx, mainCanvas, scaleX, scaleY) {
     boxY = cachedDesktopFpsY;
   }
 
-  const pad = 2;
-  const targetPhysW = Math.max(16, Math.ceil((boxW + pad * 2) * scaleX));
-  const targetPhysH = Math.max(12, Math.ceil((boxH + pad * 2) * scaleY));
-  const scaleKey = `${targetPhysW}_${targetPhysH}`;
-
-  if (!fpsCacheCanvas && typeof document !== 'undefined') {
-    fpsCacheCanvas = document.createElement('canvas');
-    fpsCacheCtx = fpsCacheCanvas.getContext('2d');
-  }
-
-  if (fpsCacheCanvas && fpsCacheCtx) {
-    if (fpsCachePhysW !== targetPhysW || fpsCachePhysH !== targetPhysH) {
-      fpsCacheCanvas.width = targetPhysW;
-      fpsCacheCanvas.height = targetPhysH;
-      fpsCachePhysW = targetPhysW;
-      fpsCachePhysH = targetPhysH;
-      fpsCachedScaleKey = '';
-    }
-
-    if (fpsCachedValue !== fps || fpsCachedScaleKey !== scaleKey) {
-      fpsCachedValue = fps;
-      fpsCachedScaleKey = scaleKey;
-      const fpsColor = fps >= 50 ? '#39ff14' : (fps >= 30 ? '#ffbe0b' : '#ff2a85');
-
-      fpsCacheCtx.setTransform(1, 0, 0, 1, 0, 0);
-      fpsCacheCtx.clearRect(0, 0, targetPhysW, targetPhysH);
-      fpsCacheCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
-      drawHudCard(fpsCacheCtx, pad, pad, boxW, boxH, 5, 'rgba(13, 2, 33, 0.78)', 'rgba(184, 163, 224, 0.42)', 1, true);
-
-      fpsCacheCtx.font = '800 11px monospace';
-      fpsCacheCtx.textAlign = 'left';
-      fpsCacheCtx.textBaseline = 'middle';
-      fpsCacheCtx.fillStyle = '#b8a3e0';
-      fpsCacheCtx.fillText('FPS', pad + 8, pad + boxH * 0.5 + 0.5);
-
-      fpsCacheCtx.textAlign = 'right';
-      fpsCacheCtx.fillStyle = fpsColor;
-      fpsCacheCtx.fillText(`${fps}`, pad + boxW - 8, pad + boxH * 0.5 + 0.5);
-    }
-
-    // 1:1 пиксельное копирование бейджа FPS без масштабирования
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(
-      fpsCacheCanvas,
-      Math.round((boxX - pad) * scaleX),
-      Math.round((boxY - pad) * scaleY)
-    );
-    ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+  const scaleKey = `${boxX}_${boxY}_${physW}_${physH}`;
+  if (_hadFpsOnCanvas && fpsCachedValue === fps && fpsCachedScaleKey === scaleKey) {
     return;
   }
 
-  // Резервная прямая отрисовка, если offscreen-канвас недоступен
+  fpsCachedValue = fps;
+  fpsCachedScaleKey = scaleKey;
+
+  const px = Math.max(0, Math.floor((boxX - 3) * scaleX));
+  const py = Math.max(0, Math.floor((boxY - 3) * scaleY));
+  const pw = Math.min(physW - px, Math.ceil((boxW + 6) * scaleX));
+  const ph = Math.min(physH - py, Math.ceil((boxH + 6) * scaleY));
+
+  targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+  if (_hadFpsOnCanvas) {
+    targetCtx.clearRect(_fpsPrevRect.px, _fpsPrevRect.py, _fpsPrevRect.pw, _fpsPrevRect.ph);
+  }
+  targetCtx.clearRect(px, py, pw, ph);
+  _fpsPrevRect.px = px;
+  _fpsPrevRect.py = py;
+  _fpsPrevRect.pw = pw;
+  _fpsPrevRect.ph = ph;
+  _hadFpsOnCanvas = true;
+
   const fpsColor = fps >= 50 ? '#39ff14' : (fps >= 30 ? '#ffbe0b' : '#ff2a85');
-  ctx.save();
-  drawHudCard(ctx, boxX, boxY, boxW, boxH, 5, 'rgba(13, 2, 33, 0.78)', 'rgba(184, 163, 224, 0.42)', 1, true);
-  ctx.font = '800 11px monospace';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#b8a3e0';
-  ctx.fillText('FPS', boxX + 8, boxY + boxH * 0.5 + 0.5);
-  ctx.textAlign = 'right';
-  ctx.fillStyle = fpsColor;
-  ctx.fillText(`${fps}`, boxX + boxW - 8, boxY + boxH * 0.5 + 0.5);
-  ctx.restore();
+  targetCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+  if ('fontVariantNumeric' in targetCtx) {
+    targetCtx.fontVariantNumeric = 'tabular-nums';
+  }
+  drawHudCard(targetCtx, boxX, boxY, boxW, boxH, 5, 'rgba(13, 2, 33, 0.82)', 'rgba(184, 163, 224, 0.48)', 1.1);
+
+  targetCtx.font = `800 11px ${UI_FONT}`;
+  targetCtx.textAlign = 'left';
+  targetCtx.textBaseline = 'middle';
+  targetCtx.fillStyle = '#b8a3e0';
+  targetCtx.fillText('FPS', boxX + 8, boxY + boxH * 0.5 + 0.5);
+
+  targetCtx.textAlign = 'right';
+  targetCtx.fillStyle = fpsColor;
+  targetCtx.fillText(`${fps}`, boxX + boxW - 8, boxY + boxH * 0.5 + 0.5);
 }
 
 /**
- * Пакетная сегментированная шкала спидометра из 22 наклонных делений (4..6 draw calls вместо 44)
+ * Пакетная сегментированная шкала спидометра из 22 наклонных делений
  */
 function renderSegmentedSpeedBar(ctx, barX, barY, barW, barH, barFillRatio, damageMaxKmh, isReversing) {
   const segCount = SPEEDO_SEGMENTS;
@@ -695,7 +785,6 @@ function renderSegmentedSpeedBar(ctx, barX, barY, barW, barH, barFillRatio, dama
   const allowedCount = isReversing ? segCount : Math.ceil(allowedRatio * segCount);
   const litEnd = Math.min(litCount, allowedCount);
 
-  // 1. Активные деления (пакетно по цветовым зонам)
   if (litEnd > 0) {
     if (isReversing) {
       ctx.fillStyle = '#ffffff';
@@ -705,7 +794,6 @@ function renderSegmentedSpeedBar(ctx, barX, barY, barW, barH, barFillRatio, dama
       }
       ctx.fill();
     } else {
-      // Зона циана (0..11), янтаря (12..17) и неон-розового (18..21)
       const cyanEnd = Math.min(litEnd, 12);
       if (cyanEnd > 0) {
         ctx.fillStyle = '#00f0ff';
@@ -734,7 +822,6 @@ function renderSegmentedSpeedBar(ctx, barX, barY, barW, barH, barFillRatio, dama
       }
     }
 
-    // Верхний блик-кант по всем активным делениям за один пакетный draw call
     ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
     ctx.beginPath();
     const glossShift = skew * 0.72;
@@ -745,7 +832,6 @@ function renderSegmentedSpeedBar(ctx, barX, barY, barW, barH, barFillRatio, dama
     ctx.fill();
   }
 
-  // 2. Неактивные доступные деления (1 пакетный draw call)
   if (litEnd < allowedCount) {
     ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
     ctx.beginPath();
@@ -755,7 +841,6 @@ function renderSegmentedSpeedBar(ctx, barX, barY, barW, barH, barFillRatio, dama
     ctx.fill();
   }
 
-  // 3. Заблокированная повреждениями зона шкалы (1 пакетный draw call)
   if (!isReversing && allowedCount < segCount) {
     ctx.fillStyle = 'rgba(255, 34, 88, 0.42)';
     ctx.beginPath();
@@ -765,7 +850,6 @@ function renderSegmentedSpeedBar(ctx, barX, barY, barW, barH, barFillRatio, dama
     ctx.fill();
   }
 
-  // 4. Яркая наклонная отсечка текущего лимита скорости при повреждениях кузова
   if (!isReversing && allowedRatio < 1) {
     const limitX = barX + allowedCount * stride - gap * 0.5;
     fillSlantedBlock(ctx, limitX - 1.5, barY - 2, 3.0, barH + 4, skew, '#ff2a55');
@@ -774,15 +858,12 @@ function renderSegmentedSpeedBar(ctx, barX, barY, barW, barH, barFillRatio, dama
 }
 
 /**
- * Отрисовка всех виджетов игрового HUD в целевой контекст (offscreen-кэш или резервный ctx)
- * с одновременной записью точных границ занятых областей в _hudRects.
+ * Отрисовка текстовых виджетов и спидометра в кэш-слой HUD (без миникарты, которая рисуется напрямую)
  */
 function drawPlayingHudWidgets(
   ctx,
   logicalWidth,
   isCompact,
-  isLowTier,
-  reduceMotion,
   isReversing,
   kmh,
   damageMaxKmh,
@@ -795,7 +876,7 @@ function drawPlayingHudWidgets(
 ) {
   _hudRectCount = 0;
 
-  ctx.save();
+  ctx.globalAlpha = 1;
   ctx.textBaseline = 'alphabetic';
   if ('fontVariantNumeric' in ctx) {
     ctx.fontVariantNumeric = 'tabular-nums';
@@ -803,7 +884,7 @@ function drawPlayingHudWidgets(
 
   if (state.gameMode === 'circuit') {
     const leftBoxW = isCompact ? 186 : 218;
-    drawHudCard(ctx, 14, 14, leftBoxW, 76, 9, 'rgba(13, 2, 33, 0.82)', 'rgba(57, 255, 20, 0.62)', 1.6, isLowTier);
+    drawHudCard(ctx, 14, 14, leftBoxW, 76, 9, 'rgba(13, 2, 33, 0.82)', 'rgba(57, 255, 20, 0.62)', 1.6);
 
     ctx.fillStyle = '#39ff14';
     ctx.font = `800 10.5px ${UI_FONT}`;
@@ -836,7 +917,7 @@ function drawPlayingHudWidgets(
     let nextLeftPanelY = 98;
 
     if (state.isSlipstreaming) {
-      drawHudCard(ctx, 14, nextLeftPanelY, leftBoxW, 24, 6, 'rgba(57, 255, 20, 0.92)', '#d8ffcb', 1, true);
+      drawHudCard(ctx, 14, nextLeftPanelY, leftBoxW, 24, 6, 'rgba(57, 255, 20, 0.92)', '#d8ffcb', 1);
       ctx.fillStyle = '#0b1c08';
       ctx.font = `900 11px ${UI_FONT}`;
       ctx.textAlign = 'center';
@@ -847,7 +928,7 @@ function drawPlayingHudWidgets(
     }
 
     if (state.difficulty === 'hardcore') {
-      drawHudCard(ctx, 14, nextLeftPanelY, leftBoxW, 39, 8, 'rgba(13, 2, 33, 0.82)', 'rgba(255, 190, 11, 0.60)', 1.5, isLowTier);
+      drawHudCard(ctx, 14, nextLeftPanelY, leftBoxW, 39, 8, 'rgba(13, 2, 33, 0.82)', 'rgba(255, 190, 11, 0.60)', 1.5);
       drawEngineHeatMeter(ctx, 25, nextLeftPanelY + 16, nextLeftPanelY + 23, leftBoxW - 22);
       leftBottomY = nextLeftPanelY + 39;
     }
@@ -864,8 +945,7 @@ function drawPlayingHudWidgets(
       10,
       'rgba(13, 2, 33, 0.84)',
       state.raceFinishCountdown > 0 ? '#ffbe0b' : '#39ff14',
-      2,
-      isLowTier
+      2
     );
 
     ctx.fillStyle = state.raceFinishCountdown > 0 ? '#ffbe0b' : '#39ff14';
@@ -897,7 +977,7 @@ function drawPlayingHudWidgets(
 
     let centerBottomY = 86;
     if (countdownDigit > 0) {
-      drawHudCard(ctx, logicalWidth * 0.5 - 70, 108, 140, 62, 12, 'rgba(13, 2, 33, 0.88)', '#ffbe0b', 2.5, isLowTier);
+      drawHudCard(ctx, logicalWidth * 0.5 - 70, 108, 140, 62, 12, 'rgba(13, 2, 33, 0.88)', '#ffbe0b', 2.5);
 
       drawChromeSkewText(
         ctx,
@@ -912,14 +992,12 @@ function drawPlayingHudWidgets(
     }
 
     pushHudRect(logicalWidth * 0.5 - centerW * 0.5 - 5, 10, centerW + 10, centerBottomY - 5, logicalWidth);
-
-    renderCircuitMinimap(ctx, logicalWidth, isCompact);
   } else {
     const leftPanelW = 218;
     const innerPad = 12;
     const innerW = leftPanelW - innerPad * 2;
 
-    drawHudCard(ctx, 14, 14, leftPanelW, 76, 9, 'rgba(13, 2, 33, 0.78)', 'rgba(0, 240, 255, 0.56)', 1.6, isLowTier);
+    drawHudCard(ctx, 14, 14, leftPanelW, 76, 9, 'rgba(13, 2, 33, 0.78)', 'rgba(0, 240, 255, 0.56)', 1.6);
 
     ctx.fillStyle = '#00f0ff';
     ctx.font = `800 10.5px ${UI_FONT}`;
@@ -928,7 +1006,7 @@ function drawPlayingHudWidgets(
 
     drawChromeSkewText(
       ctx,
-      Math.floor(state.score).toLocaleString(getNumberLocale()),
+      formatScoreInt(state.score),
       14 + innerPad,
       58,
       24,
@@ -944,7 +1022,7 @@ function drawPlayingHudWidgets(
     let leftBottomY = 90;
 
     if (oncomingBonus) {
-      drawHudCard(ctx, 14, 98, 166, 26, 6, 'rgba(255, 190, 11, 0.94)', '#fff3b0', 1, true);
+      drawHudCard(ctx, 14, 98, 166, 26, 6, 'rgba(255, 190, 11, 0.94)', '#fff3b0', 1);
       ctx.fillStyle = '#140326';
       ctx.font = `900 12px ${UI_FONT}`;
       ctx.textAlign = 'center';
@@ -955,7 +1033,7 @@ function drawPlayingHudWidgets(
 
     if (state.difficulty === 'hardcore') {
       const panelY = oncomingBonus ? 132 : 98;
-      drawHudCard(ctx, 14, panelY, leftPanelW, 67, 8, 'rgba(13, 2, 33, 0.82)', 'rgba(255, 190, 11, 0.60)', 1.5, isLowTier);
+      drawHudCard(ctx, 14, panelY, leftPanelW, 67, 8, 'rgba(13, 2, 33, 0.82)', 'rgba(255, 190, 11, 0.60)', 1.5);
 
       ctx.fillStyle = '#ffbe0b';
       ctx.font = `800 10.5px ${UI_FONT}`;
@@ -965,7 +1043,6 @@ function drawPlayingHudWidgets(
         panelY + 18
       );
 
-      // Пакетная отрисовка ячеек прочности (2 draw calls вместо 5)
       const cellGap = 5;
       const cellSkew = 3.0;
       const cellW = (innerW - cellSkew - cellGap * Math.max(0, MAX_HARDCORE_COLLISIONS - 1)) / Math.max(1, MAX_HARDCORE_COLLISIONS);
@@ -1007,8 +1084,7 @@ function drawPlayingHudWidgets(
         ? 'rgba(170, 12, 58, 0.92)'
         : (isLowTime ? 'rgba(120, 8, 45, 0.88)' : 'rgba(13, 2, 33, 0.82)'),
       hasPenaltyFlash ? '#ff4d8d' : (isLowTime ? '#ff2a85' : '#ffbe0b'),
-      hasPenaltyFlash ? 2.5 : 2,
-      isLowTier
+      hasPenaltyFlash ? 2.5 : 2
     );
 
     ctx.fillStyle = hasPenaltyFlash ? '#ffffff' : (isLowTime ? '#ffd6e7' : '#ffbe0b');
@@ -1028,21 +1104,21 @@ function drawPlayingHudWidgets(
 
     let centerBottomY = 82;
     if (hasPenaltyFlash) {
-      ctx.save();
+      const prevA = ctx.globalAlpha;
       ctx.globalAlpha = Math.min(1, state.timePenaltyFlash * 1.4);
-      drawHudCard(ctx, logicalWidth * 0.5 - 48, 86, 96, 22, 5, '#ff2a85', '#ffd6e7', 1, true);
+      drawHudCard(ctx, logicalWidth * 0.5 - 48, 86, 96, 22, 5, '#ff2a85', '#ffd6e7', 1);
       ctx.fillStyle = '#ffffff';
       ctx.font = `900 13px ${UI_FONT}`;
       ctx.textAlign = 'center';
       ctx.fillText(t('hudPenaltySec', { sec: Math.round(COLLISION_TIME_PENALTY) }), logicalWidth * 0.5, 101);
-      ctx.restore();
+      ctx.globalAlpha = prevA;
       centerBottomY = 108;
     }
 
     pushHudRect(logicalWidth * 0.5 - 86, 10, 172, centerBottomY - 5, logicalWidth);
   }
 
-  // Правый нижний угол: аркадный цифровой спидометр со срезанными углами, хромом и сегментированной шкалой
+  // Правый нижний угол: аркадный цифровой спидометр
   const speedoW = 198;
   const speedoH = 82;
   const speedoX = logicalWidth - speedoW - 14;
@@ -1057,15 +1133,14 @@ function drawPlayingHudWidgets(
     11,
     'rgba(13, 2, 33, 0.86)',
     isReversing ? 'rgba(255, 255, 255, 0.80)' : 'rgba(255, 42, 133, 0.65)',
-    1.6,
-    isLowTier
+    1.6
   );
 
   const badgeX = speedoX + 12;
   const badgeW = 58;
 
   if (isReversing) {
-    drawHudCard(ctx, badgeX, speedoY + 15, 28, 30, 5, '#ffffff', null, 1, true);
+    drawHudCard(ctx, badgeX, speedoY + 15, 28, 30, 5, '#ffffff', null, 1);
     ctx.fillStyle = '#0d0221';
     ctx.font = `900 19px ${UI_FONT}`;
     ctx.textAlign = 'center';
@@ -1080,8 +1155,7 @@ function drawPlayingHudWidgets(
       4,
       'rgba(255, 42, 95, 0.25)',
       'rgba(255, 77, 120, 0.78)',
-      1,
-      true
+      1
     );
 
     ctx.fillStyle = '#ff6b93';
@@ -1089,7 +1163,6 @@ function drawPlayingHudWidgets(
     ctx.textAlign = 'center';
     ctx.fillText(`MAX ${damageMaxKmh}`, badgeX + badgeW * 0.5, speedoY + 22);
 
-    // Приборный значок Check Engine
     if (state.gameMode !== 'circuit' && state.visualDamage >= 3) {
       const lampY = speedoY + 30;
       const lampH = 22;
@@ -1102,14 +1175,12 @@ function drawPlayingHudWidgets(
         4,
         checkEngineBlink ? 'rgba(255, 145, 0, 0.20)' : 'rgba(255, 110, 0, 0.06)',
         checkEngineBlink ? 'rgba(255, 174, 0, 0.85)' : 'rgba(255, 130, 0, 0.30)',
-        1,
-        true
+        1
       );
       drawCheckEngineIcon(ctx, badgeX + badgeW * 0.5, lampY + lampH * 0.5 + 0.5, 1.12, checkEngineBlink);
     }
   }
 
-  // Наклонные хромированные цифры текущей скорости
   drawChromeSkewText(
     ctx,
     `${kmh}`,
@@ -1133,17 +1204,25 @@ function drawPlayingHudWidgets(
   renderSegmentedSpeedBar(ctx, barX, barY, barW, barH, barFillRatio, damageMaxKmh, isReversing);
   pushHudRect(speedoX - 4, speedoY - 4, speedoW + 8, speedoH + 8, logicalWidth);
 
-  // Центральный аркадный баннер уведомлений со срезанными углами и курсивным наклоном текста
+  // Центральный аркадный баннер уведомлений с кэшированным измерением ширины текста
   if (state.bannerTimer > 0 && state.bannerText) {
     const alpha = Math.min(1, state.bannerTimer * 2);
     const maxBannerW = logicalWidth - 48;
     const bannerY = 224;
     const fontPx = isCompact ? 18 : 22;
+    const bannerFont = `900 ${fontPx}px ${UI_FONT}`;
+
     ctx.globalAlpha = alpha;
-    ctx.font = `900 ${fontPx}px ${UI_FONT}`;
+    ctx.font = bannerFont;
     ctx.textAlign = 'center';
 
-    const measuredW = Math.min(maxBannerW, ctx.measureText(state.bannerText).width);
+    const measureKey = `${fontPx}_${state.bannerText}`;
+    if (measureKey !== cachedBannerMeasureKey) {
+      cachedBannerMeasureKey = measureKey;
+      cachedBannerMeasuredW = ctx.measureText(state.bannerText).width;
+    }
+
+    const measuredW = Math.min(maxBannerW, cachedBannerMeasuredW);
     const pillW = measuredW + 34;
     const pillH = isCompact ? 32 : 36;
     const pillX = logicalWidth * 0.5 - pillW * 0.5;
@@ -1158,8 +1237,7 @@ function drawPlayingHudWidgets(
       8,
       'rgba(13, 2, 33, 0.84)',
       state.bannerColor,
-      1.5,
-      isLowTier
+      1.5
     );
 
     ctx.save();
@@ -1170,40 +1248,104 @@ function drawPlayingHudWidgets(
     ctx.fillText(state.bannerText, 0, 0, maxBannerW);
     ctx.restore();
 
+    ctx.globalAlpha = 1;
     pushHudRect(pillX - 6, pillY - 6, pillW + 12, pillH + 12, logicalWidth);
   }
-
-  ctx.restore();
 }
 
 /**
- * Основная отрисовка HUD поверх игровой сцены.
- * Использует offscreen-кэш с обновлением по бюджету profile.hudUpdateIntervalMs и региональный 1:1 блиттинг.
+ * Основная отрисовка HUD поверх игровой сцены:
+ * - рисуется в отдельный прозрачный холст #hudCanvas в точном физическом разрешении экрана (CSS × DPR),
+ *   полностью устраняя мыло от апскейла 540p и пикселизацию от сниженного renderScale на Low/Medium;
+ * - плашки перерисовываются только при изменении цифр (0 вызовов drawImage на остальных кадрах).
  */
 export function renderHUD(ctx) {
   const logicalWidth = state.logicalWidth;
   const mainCanvas = ctx.canvas;
-  const physW = (mainCanvas && mainCanvas.width) || logicalWidth;
-  const physH = (mainCanvas && mainCanvas.height) || LOGICAL_HEIGHT;
-  const scaleX = logicalWidth > 0 ? physW / logicalWidth : 1;
-  const scaleY = physH / LOGICAL_HEIGHT;
+  const profile = getActiveRenderProfile();
 
-  if (state.gameState !== STATE.PLAYING) {
-    if (state.settings.showFps) {
-      renderFpsCounter(ctx, mainCanvas, scaleX, scaleY);
+  if (!ensureHudOverlayCanvas(mainCanvas)) {
+    return;
+  }
+
+  const wantVisible = state.gameState === STATE.PLAYING || Boolean(state.settings.showFps);
+  if (!wantVisible) {
+    if (_hudHasContent) {
+      hudOverlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+      hudOverlayCtx.clearRect(0, 0, hudLayerPhysW, hudLayerPhysH);
+      _prevPhysRectCount = 0;
+      _hadMinimapOnCanvas = false;
+      _hadFpsOnCanvas = false;
+      _hudHasContent = false;
+      _wasPlayingActive = false;
+      fpsCachedValue = -1;
     }
+    setHudCanvasVisible(false);
     hudLayerForceDirty = true;
     return;
   }
 
-  const profile = getActiveRenderProfile();
-  const isLowTier = profile.tier === 'low';
-  const hudIntervalMs = profile.hudUpdateIntervalMs || 16;
+  setHudCanvasVisible(true);
+
+  const cssW = state.viewportCssW || (mainCanvas && mainCanvas.clientWidth) || logicalWidth;
+  const cssH = state.viewportCssH || (mainCanvas && mainCanvas.clientHeight) || LOGICAL_HEIGHT;
+  const rawDpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+  const maxDpr = (profile.tier === 'low' && state.cachedIsTouch) ? 2.0 : 3.0;
+  const effDpr = Math.min(rawDpr, maxDpr);
+  const physW = Math.max(240, Math.round(cssW * effDpr));
+  const physH = Math.max(135, Math.round(cssH * effDpr));
+  const scaleX = physW / Math.max(1, logicalWidth);
+  const scaleY = physH / LOGICAL_HEIGHT;
+
+  if (hudLayerPhysW !== physW || hudLayerPhysH !== physH) {
+    hudOverlayCanvas.width = physW;
+    hudOverlayCanvas.height = physH;
+    hudLayerPhysW = physW;
+    hudLayerPhysH = physH;
+    _prevPhysRectCount = 0;
+    _hadMinimapOnCanvas = false;
+    _hadFpsOnCanvas = false;
+    _hudHasContent = false;
+    hudLayerForceDirty = true;
+    fpsCachedValue = -1;
+  }
+
+  if (state.gameState !== STATE.PLAYING) {
+    if (_wasPlayingActive) {
+      hudOverlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+      hudOverlayCtx.clearRect(0, 0, physW, physH);
+      _prevPhysRectCount = 0;
+      _hadMinimapOnCanvas = false;
+      _hadFpsOnCanvas = false;
+      _wasPlayingActive = false;
+      fpsCachedValue = -1;
+    }
+    renderFpsCounter(hudOverlayCtx, mainCanvas, scaleX, scaleY, physW, physH);
+    _hudHasContent = true;
+    hudLayerForceDirty = true;
+    return;
+  }
+
+  _wasPlayingActive = true;
+
+  if (_hadMinimapOnCanvas && state.gameMode !== 'circuit') {
+    hudOverlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+    hudOverlayCtx.clearRect(_minimapPrevRect.px, _minimapPrevRect.py, _minimapPrevRect.pw, _minimapPrevRect.ph);
+    _hadMinimapOnCanvas = false;
+  }
+
+  if (_hadFpsOnCanvas && !state.settings.showFps) {
+    hudOverlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+    hudOverlayCtx.clearRect(_fpsPrevRect.px, _fpsPrevRect.py, _fpsPrevRect.pw, _fpsPrevRect.ph);
+    _hadFpsOnCanvas = false;
+    fpsCachedValue = -1;
+  }
+
+  const hudIntervalMs = profile.hudUpdateIntervalMs !== undefined ? profile.hudUpdateIntervalMs : 16;
   const reduceMotion = Boolean(reducedMotionQuery && reducedMotionQuery.matches);
   const isCompact = state.cachedIsTouch || logicalWidth <= 780;
   const lang = getLang();
 
-  // Собираем текущие показатели для проверки необходимости перерисовки кэша
   const input = state.input;
   const isReversing =
     state.raceCountdownTimer <= 0 &&
@@ -1239,155 +1381,102 @@ export function renderHUD(ctx) {
   const heatPct = state.difficulty === 'hardcore' ? Math.round(state.engineHeat) : 0;
   const scoreInt = state.gameMode !== 'circuit' ? Math.floor(state.score) : 0;
   const timeDec = state.gameMode !== 'circuit' ? Math.round(state.timeLeft * 10) : 0;
+  const raceTimeTick = state.gameMode === 'circuit'
+    ? Math.floor(state.raceElapsedTime * (profile.tier === 'high' || profile.tier === 'ultra' ? 100 : 30))
+    : 0;
   const finishDec = state.gameMode === 'circuit' ? Math.round(state.raceFinishCountdown * 10) : 0;
 
-  // Инициализируем offscreen-канвас слоя HUD при первом вызове или изменении физического разрешения
-  if (!hudLayerCanvas && typeof document !== 'undefined') {
-    hudLayerCanvas = document.createElement('canvas');
-    hudLayerCtx = hudLayerCanvas.getContext('2d');
-  }
+  const S = _hudSnap;
+  const immediateDirty =
+    hudLayerForceDirty ||
+    S.gameMode !== state.gameMode ||
+    S.difficulty !== state.difficulty ||
+    S.lang !== lang ||
+    S.isCompact !== isCompact ||
+    S.isPaused !== state.isPaused ||
+    S.seedId !== state.circuitSeedId ||
+    S.isReversing !== isReversing ||
+    S.isSlipstreaming !== state.isSlipstreaming ||
+    S.oncomingBonus !== oncomingBonus ||
+    S.isOverheated !== state.isOverheated ||
+    S.rank !== state.playerRank ||
+    S.rivalsCount !== state.rivals.length ||
+    S.lap !== displayLap ||
+    S.totalLaps !== state.circuitTotalLaps ||
+    S.collisionsLeft !== state.collisionsLeft ||
+    S.damageMaxKmh !== damageMaxKmh ||
+    S.countdownDigit !== countdownDigit ||
+    S.hasPenalty !== hasPenaltyFlash ||
+    S.bannerText !== activeBannerText ||
+    S.bannerColor !== activeBannerColor ||
+    S.checkEngineVisible !== checkEngineVisible;
 
-  if (hudLayerCanvas && hudLayerCtx) {
-    if (hudLayerPhysW !== physW || hudLayerPhysH !== physH) {
-      hudLayerCanvas.width = physW;
-      hudLayerCanvas.height = physH;
-      hudLayerPhysW = physW;
-      hudLayerPhysH = physH;
-      hudLayerForceDirty = true;
-    }
+  const nowMs = typeof performance !== 'undefined' ? performance.now() : state.animClockMs;
+  const elapsedMs = nowMs - lastHudRedrawMs;
+  const intervalReady = elapsedMs >= hudIntervalMs || elapsedMs < 0;
 
-    const S = _hudSnap;
-    // Дискретные события перерисовываются мгновенно (0 мс задержки реакции интерфейса)
-    const immediateDirty =
-      hudLayerForceDirty ||
-      S.gameMode !== state.gameMode ||
-      S.difficulty !== state.difficulty ||
-      S.lang !== lang ||
-      S.tier !== profile.tier ||
-      S.isCompact !== isCompact ||
-      S.isPaused !== state.isPaused ||
-      S.seedId !== state.circuitSeedId ||
-      S.isReversing !== isReversing ||
-      S.isSlipstreaming !== state.isSlipstreaming ||
-      S.oncomingBonus !== oncomingBonus ||
-      S.isOverheated !== state.isOverheated ||
-      S.rank !== state.playerRank ||
-      S.rivalsCount !== state.rivals.length ||
-      S.lap !== displayLap ||
-      S.totalLaps !== state.circuitTotalLaps ||
-      S.collisionsLeft !== state.collisionsLeft ||
-      S.damageMaxKmh !== damageMaxKmh ||
-      S.countdownDigit !== countdownDigit ||
-      S.hasPenalty !== hasPenaltyFlash ||
-      S.bannerText !== activeBannerText ||
-      S.bannerColor !== activeBannerColor ||
-      S.checkEngineVisible !== checkEngineVisible;
+  const throttledDirty = !immediateDirty && intervalReady && (
+    S.kmh !== kmh ||
+    S.barLit !== barLitCount ||
+    S.checkEngineBlink !== checkEngineBlink ||
+    S.bannerAlphaStep !== bannerAlphaStep ||
+    S.penaltyStep !== penaltyStep ||
+    S.timerBlink !== timerBlink ||
+    S.distStep !== distStep ||
+    S.heatPct !== heatPct ||
+    S.scoreInt !== scoreInt ||
+    S.timeDec !== timeDec ||
+    S.raceTimeTick !== raceTimeTick ||
+    S.finishDec !== finishDec ||
+    S.bestLapTime !== state.bestLapTime
+  );
 
-    const nowMs = typeof performance !== 'undefined' ? performance.now() : state.animClockMs;
-    const elapsedMs = nowMs - lastHudRedrawMs;
-    const intervalReady = elapsedMs >= hudIntervalMs || elapsedMs < 0;
+  if (immediateDirty || throttledDirty) {
+    hudLayerForceDirty = false;
+    lastHudRedrawMs = nowMs;
 
-    // Непрерывно тикающие показатели обновляются с частотой hudUpdateIntervalMs (20/30/60 Гц)
-    const throttledDirty = !immediateDirty && intervalReady && (
-      S.kmh !== kmh ||
-      S.barLit !== barLitCount ||
-      S.checkEngineBlink !== checkEngineBlink ||
-      S.bannerAlphaStep !== bannerAlphaStep ||
-      S.penaltyStep !== penaltyStep ||
-      S.timerBlink !== timerBlink ||
-      S.distStep !== distStep ||
-      S.heatPct !== heatPct ||
-      S.scoreInt !== scoreInt ||
-      S.timeDec !== timeDec ||
-      S.finishDec !== finishDec ||
-      S.bestLapTime !== state.bestLapTime ||
-      (state.gameMode === 'circuit' && !state.isPaused)
-    );
+    S.gameMode = state.gameMode;
+    S.difficulty = state.difficulty;
+    S.lang = lang;
+    S.isCompact = isCompact;
+    S.isPaused = state.isPaused;
+    S.seedId = state.circuitSeedId;
+    S.isReversing = isReversing;
+    S.isSlipstreaming = state.isSlipstreaming;
+    S.oncomingBonus = oncomingBonus;
+    S.isOverheated = state.isOverheated;
+    S.rank = state.playerRank;
+    S.rivalsCount = state.rivals.length;
+    S.lap = displayLap;
+    S.totalLaps = state.circuitTotalLaps;
+    S.collisionsLeft = state.collisionsLeft;
+    S.damageMaxKmh = damageMaxKmh;
+    S.countdownDigit = countdownDigit;
+    S.hasPenalty = hasPenaltyFlash;
+    S.bannerText = activeBannerText;
+    S.bannerColor = activeBannerColor;
+    S.kmh = kmh;
+    S.barLit = barLitCount;
+    S.checkEngineVisible = checkEngineVisible;
+    S.checkEngineBlink = checkEngineBlink;
+    S.bannerAlphaStep = bannerAlphaStep;
+    S.penaltyStep = penaltyStep;
+    S.timerBlink = timerBlink;
+    S.distStep = distStep;
+    S.heatPct = heatPct;
+    S.scoreInt = scoreInt;
+    S.timeDec = timeDec;
+    S.raceTimeTick = raceTimeTick;
+    S.finishDec = finishDec;
+    S.bestLapTime = state.bestLapTime;
 
-    if (immediateDirty || throttledDirty) {
-      hudLayerForceDirty = false;
-      lastHudRedrawMs = nowMs;
+    clearPreviousHudRects(hudOverlayCtx, physW, physH);
+    hudOverlayCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
 
-      S.gameMode = state.gameMode;
-      S.difficulty = state.difficulty;
-      S.lang = lang;
-      S.tier = profile.tier;
-      S.isCompact = isCompact;
-      S.isPaused = state.isPaused;
-      S.seedId = state.circuitSeedId;
-      S.isReversing = isReversing;
-      S.isSlipstreaming = state.isSlipstreaming;
-      S.oncomingBonus = oncomingBonus;
-      S.isOverheated = state.isOverheated;
-      S.rank = state.playerRank;
-      S.rivalsCount = state.rivals.length;
-      S.lap = displayLap;
-      S.totalLaps = state.circuitTotalLaps;
-      S.collisionsLeft = state.collisionsLeft;
-      S.damageMaxKmh = damageMaxKmh;
-      S.countdownDigit = countdownDigit;
-      S.hasPenalty = hasPenaltyFlash;
-      S.bannerText = activeBannerText;
-      S.bannerColor = activeBannerColor;
-      S.kmh = kmh;
-      S.barLit = barLitCount;
-      S.checkEngineVisible = checkEngineVisible;
-      S.checkEngineBlink = checkEngineBlink;
-      S.bannerAlphaStep = bannerAlphaStep;
-      S.penaltyStep = penaltyStep;
-      S.timerBlink = timerBlink;
-      S.distStep = distStep;
-      S.heatPct = heatPct;
-      S.scoreInt = scoreInt;
-      S.timeDec = timeDec;
-      S.finishDec = finishDec;
-      S.bestLapTime = state.bestLapTime;
-
-      hudLayerCtx.setTransform(1, 0, 0, 1, 0, 0);
-      hudLayerCtx.clearRect(0, 0, physW, physH);
-      hudLayerCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
-
-      drawPlayingHudWidgets(
-        hudLayerCtx,
-        logicalWidth,
-        isCompact,
-        isLowTier,
-        reduceMotion,
-        isReversing,
-        kmh,
-        damageMaxKmh,
-        barFillRatio,
-        oncomingBonus,
-        countdownDigit,
-        hasPenaltyFlash,
-        timerBlink,
-        checkEngineBlink
-      );
-    }
-
-    // Региональный 1:1 пиксельный блиттинг только занятых виджетами областей (~5–8× меньше овердроу)
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    for (let i = 0; i < _hudRectCount; i++) {
-      const r = _hudRects[i];
-      const px = Math.max(0, Math.floor(r.x * scaleX));
-      const py = Math.max(0, Math.floor(r.y * scaleY));
-      const px2 = Math.min(physW, Math.ceil((r.x + r.w) * scaleX));
-      const py2 = Math.min(physH, Math.ceil((r.y + r.h) * scaleY));
-      const pw = px2 - px;
-      const ph = py2 - py;
-      if (pw > 0 && ph > 0) {
-        ctx.drawImage(hudLayerCanvas, px, py, pw, ph, px, py, pw, ph);
-      }
-    }
-    ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
-  } else {
-    // Резервный прямой рендер HUD, если offscreen-канвас недоступен
     drawPlayingHudWidgets(
-      ctx,
+      hudOverlayCtx,
       logicalWidth,
       isCompact,
-      isLowTier,
-      reduceMotion,
       isReversing,
       kmh,
       damageMaxKmh,
@@ -1398,9 +1487,18 @@ export function renderHUD(ctx) {
       timerBlink,
       checkEngineBlink
     );
+
+    snapshotHudPhysRects(scaleX, scaleY, physW, physH);
+    _hudHasContent = true;
+  }
+
+  if (state.gameMode === 'circuit') {
+    renderCircuitMinimapDirect(hudOverlayCtx, isCompact, scaleX, scaleY, physW, physH);
+    _hudHasContent = true;
   }
 
   if (state.settings.showFps) {
-    renderFpsCounter(ctx, mainCanvas, scaleX, scaleY);
+    renderFpsCounter(hudOverlayCtx, mainCanvas, scaleX, scaleY, physW, physH);
+    _hudHasContent = true;
   }
 }

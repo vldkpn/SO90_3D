@@ -36,9 +36,11 @@ import {
   findSegment,
   getPlayerWorldZ,
   getCurrentMaxAllowedKmh,
+  getActiveRenderProfile,
   isOncomingBonusActive,
   showBanner,
-  spawnParticles
+  spawnParticles,
+  recycleParticle
 } from './state.js';
 import { recordSkidMarks } from './track.js';
 import { maintainTrafficDensity, updateTrafficOnly, moveCarToSegment } from './traffic.js';
@@ -114,9 +116,10 @@ const _hitContext = { side: 'center', zone: 'front' };
 const PLAYER_VX_DECAY_RATE = -Math.log(0.035);
 const GUARDRAIL_SPEED_DECAY_RATE = -6 * Math.log(0.84);
 
-const _checkedCars = new Set();
-const _visitedSegs = new Set();
+// Компактные линейные scratch-списки вместо хеш-таблиц Set (в окне коллизий обычно 0–4 элемента)
+const _checkedCars = [];
 const _segIndicesToCheck = [];
+let _lastComputedFov = -1;
 
 /**
  * Частотно-независимый коэффициент экспоненциального сглаживания.
@@ -132,12 +135,10 @@ function getMotionShakeScale() {
 
 /**
  * Согласованное обновление углового параллакса неба (звёзды + солнце), гор и дальнего города.
- * Все слои движутся строго в одном направлении по глубине и без накопления дрейфа за круг.
  */
 function advanceParallaxOffsets(curveScroll) {
   if (state.gameMode === 'circuit') {
     state.skyOffset = MathUtil.wrap(state.skyOffset + curveScroll * (2 / CIRCUIT_FULL_TURN_SCROLL), 2);
-    // Сверхмедленный параллакс далёкого горизонта и ближнего яруса ночного города в кольцевом режиме
     state.hillOffset = MathUtil.wrap(state.hillOffset + curveScroll * (0.45 / CIRCUIT_FULL_TURN_SCROLL), 1);
     state.cityOffset = MathUtil.wrap(state.cityOffset + curveScroll * (0.85 / CIRCUIT_FULL_TURN_SCROLL), 1);
   } else {
@@ -149,7 +150,6 @@ function advanceParallaxOffsets(curveScroll) {
 
 /**
  * Непрерывная интерполяция кривизны дороги внутри сегмента по мировому Z.
- * Убирает ступенчатые скачки центробежной силы, параллакса и крена камеры на стыках сегментов.
  */
 function sampleTrackCurve(worldZ) {
   const segments = state.segments;
@@ -167,7 +167,6 @@ function sampleTrackCurve(worldZ) {
 
 /**
  * Непрерывная интерполяция продольного уклона рельефа (slope) по мировому Z.
- * Предотвращает вертикальное подрагивание наклона камеры (cameraPitch) на холмах при скорости > 100 км/ч.
  */
 function sampleTrackSlope(worldZ) {
   const segments = state.segments;
@@ -189,19 +188,19 @@ function sampleTrackSlope(worldZ) {
 }
 
 /**
- * Добавляет уникальный индекс сегмента в список кандидатов для проверки столкновений со спрайтами
+ * Добавляет уникальный индекс сегмента в компактный список кандидатов без использования Set
  */
 function addCandidateSpriteSeg(idx, totalSegs) {
-  const wrapped = ((idx % totalSegs) + totalSegs) % totalSegs;
-  if (!_visitedSegs.has(wrapped)) {
-    _visitedSegs.add(wrapped);
-    _segIndicesToCheck.push(wrapped);
+  let wrapped = idx % totalSegs;
+  if (wrapped < 0) wrapped += totalSegs;
+  for (let i = 0; i < _segIndicesToCheck.length; i++) {
+    if (_segIndicesToCheck[i] === wrapped) return;
   }
+  _segIndicesToCheck.push(wrapped);
 }
 
 /**
- * Спавн частиц моторного отсека (дым и искры из-под переднего капота) с пометкой слоя isHood:
- * рендерится между плоскостью капота и кабиной, чтобы дым шёл из капота, а не поверх багажника.
+ * Спавн частиц моторного отсека (дым и искры из-под переднего капота) с пометкой слоя isHood
  */
 function spawnHoodParticles(
   x,
@@ -216,6 +215,7 @@ function spawnHoodParticles(
   expandRate = 0,
   vxBias = 0
 ) {
+  if (!state.settings.particlesEnabled) return;
   const particles = state.particles;
   const prevLen = particles.length;
   spawnParticles(x, y, count, color, vxSpread, vyBase, sizeRange, lifeRange, gravity, expandRate);
@@ -228,15 +228,22 @@ function spawnHoodParticles(
 }
 
 /**
- * Однопроходное обновление и уплотнение массива частиц за O(N) без splice()
+ * Однопроходное обновление частиц с сохранением хронологического порядка (для батчинга в рендере)
+ * и мгновенным возвратом завершившихся слотов в Object Pool за O(1).
  */
 function updateParticles(dt) {
   const particles = state.particles;
+  const len = particles.length;
+  if (len === 0) return;
+
   let writeIdx = 0;
-  for (let i = 0; i < particles.length; i++) {
+  for (let i = 0; i < len; i++) {
     const p = particles[i];
     p.life -= dt;
-    if (p.life <= 0) continue;
+    if (p.life <= 0) {
+      recycleParticle(p);
+      continue;
+    }
 
     p.x += p.vx * dt;
     p.y += p.vy * dt;
@@ -279,9 +286,6 @@ function shiftPlayerZ(delta, trackLength) {
 
 /**
  * Регистрация столкновения и расчёт штрафов скорости, прочности и внешних повреждений кузова.
- * В режиме «Легко» все степени внешнего износа и разрушения спойлера равномерно распределены
- * по всему диапазону штрафа максимальной скорости (320 → 120 км/ч), а финальная стадия
- * достигается строго при максимальном ограничении скорости (120 км/ч).
  */
 function registerCollision(damagePoints = 1, fatalReason = null, hitContext = _hitContext) {
   if (state.gameMode === 'circuit') {
@@ -290,7 +294,6 @@ function registerCollision(damagePoints = 1, fatalReason = null, hitContext = _h
 
   const resolvedFatal = fatalReason || t('goCarWrecked');
   const isHardcore = state.difficulty === 'hardcore';
-  // В режиме «Легко» ограничиваем штраф за один удар, отвязывая его от смертельного урона хардкора
   const rawDmg = Math.max(1, damagePoints);
   const dmg = isHardcore ? rawDmg : Math.min(2, rawDmg);
   const penaltySec = Math.round(COLLISION_TIME_PENALTY);
@@ -302,15 +305,12 @@ function registerCollision(damagePoints = 1, fatalReason = null, hitContext = _h
     state.speed = cappedSpeed;
   }
 
-  // Прогресс штрафа скорости [0..1] на всём диапазоне 320 -> 120 км/ч для режима «Легко»
   const speedPenaltySpan = Math.max(1, BASE_MAX_KMH - MIN_ALLOWED_MAX_KMH);
   const arcadeProgress = isHardcore
     ? 1
     : MathUtil.clamp((BASE_MAX_KMH - cappedKmh) / speedPenaltySpan, 0, 1);
   const isArcadeMaxPenalty = !isHardcore && cappedKmh <= MIN_ALLOWED_MAX_KMH;
 
-  // Верхний предел зональных повреждений (царапины/мерцание/выбитые фары) синхронизирован с прогрессом штрафа:
-  // 1 (300–260 км/ч) -> 2 (240–140 км/ч) -> 3 (только при максимальном штрафе 120 км/ч)
   const zoneCap = isHardcore
     ? 3
     : (isArcadeMaxPenalty ? 3 : (arcadeProgress >= 0.40 ? 2 : 1));
@@ -345,22 +345,17 @@ function registerCollision(damagePoints = 1, fatalReason = null, hitContext = _h
     state.rearDamage = Math.min(zoneCap, state.rearDamage + 1);
   }
 
-  // На первом ударе заезда visualDamage ещё равен 0, что гарантирует чистый сброс стадии спойлера после рестарта
   const prevSpoilerStage = state.visualDamage === 0 ? 0 : (state.spoilerStage || 0);
   let nextVisDmg;
   if (isHardcore) {
     nextVisDmg = MAX_HARDCORE_COLLISIONS - Math.max(0, state.collisionsLeft - dmg);
   } else if (isArcadeMaxPenalty) {
-    // 120 км/ч (100% штрафа): финальная стадия внешних повреждений
     nextVisDmg = 4;
   } else if (arcadeProgress >= 0.60) {
-    // 200–140 км/ч (60–90% штрафа): дым из-под капота, копоть, троение, Check Engine
     nextVisDmg = 3;
   } else if (arcadeProgress >= 0.30) {
-    // 260–220 км/ч (30–50% штрафа): вмятины, провисание бампера, перекос номера, погнутый спойлер
     nextVisDmg = 2;
   } else if (arcadeProgress > 0) {
-    // 300–280 км/ч (10–20% штрафа): лёгкие царапины и первые трещины заднего стекла
     nextVisDmg = 1;
   } else {
     nextVisDmg = 0;
@@ -371,7 +366,6 @@ function registerCollision(damagePoints = 1, fatalReason = null, hitContext = _h
 
   const isFatalHardcore = isHardcore && (state.collisionsLeft - dmg) <= 0;
 
-  // Однократная фиксация стороны первичного повреждения спойлера
   if (state.spoilerDamageSide === 0 && nextVisDmg >= 2) {
     if (side === 'left') {
       state.spoilerDamageSide = -1;
@@ -384,8 +378,6 @@ function registerCollision(damagePoints = 1, fatalReason = null, hitContext = _h
     }
   }
 
-  // Поэтапное разрушение антикрыла:
-  // 0 (целый) -> 1 (погнут с 260 км/ч) -> 2 (отлетела одна половина с 160 км/ч) -> 3 (оторван полностью при 120 км/ч)
   let nextSpoilerStage = prevSpoilerStage;
   if (isHardcore) {
     if (isFatalHardcore || prevSpoilerStage >= 2) {
@@ -404,8 +396,7 @@ function registerCollision(damagePoints = 1, fatalReason = null, hitContext = _h
   }
   state.spoilerStage = nextSpoilerStage;
 
-  // При отрыве первой или второй половины антикрыла разлетаются осколки с соответствующей стороны багажника
-  if (nextSpoilerStage > prevSpoilerStage && nextSpoilerStage >= 2) {
+  if (state.settings.particlesEnabled && nextSpoilerStage > prevSpoilerStage && nextSpoilerStage >= 2) {
     const anchors = state.playerScreenAnchors;
     const baseSide = state.spoilerDamageSide || -1;
     const snapSide = nextSpoilerStage === 2 ? baseSide : -baseSide;
@@ -457,7 +448,6 @@ export function computeCircuitRank() {
   let rank = 1;
   for (let i = 0; i < state.rivals.length; i++) {
     const r = state.rivals[i];
-    // Уже финишировавший соперник безусловно выше игрока, даже если сбросил темп после черты
     if (r.finished || r.progressZ > state.playerProgressZ) {
       rank++;
     }
@@ -466,8 +456,7 @@ export function computeCircuitRank() {
 }
 
 /**
- * Плавная кинематика 3D-камеры (FOV, наклон на рельефе, поперечное запаздывание и крен в виражах).
- * Использует непрерывную интерполяцию рельефа/кривизны и экспоненциальный фильтр без dt-зависимых рывков.
+ * Плавная кинематика 3D-камеры с кэшированием тригонометрии FOV и пропуском расчёта крена на Low/Medium
  */
 function updateCameraDynamics(dt) {
   const forwardRatio = MathUtil.clamp(state.speed / MAX_SPEED, 0, 1.05);
@@ -478,9 +467,12 @@ function updateCameraDynamics(dt) {
   } else {
     state.currentFov = MathUtil.lerp(state.currentFov, targetFov, expSmoothing(5.5, dt));
   }
-  state.activeCameraDepth = 1 / Math.tan((state.currentFov * 0.5) * Math.PI / 180);
 
-  // Смешиваем уклон непосредственно под камерой и в точке машины игрока для бесшовного прохождения перегибов холмов
+  if (state.currentFov !== _lastComputedFov) {
+    _lastComputedFov = state.currentFov;
+    state.activeCameraDepth = 1 / Math.tan((state.currentFov * 0.5) * Math.PI / 180);
+  }
+
   const camZ = state.position;
   const lookZ = state.position + PLAYER_Z + PLAYER_CENTER_OFFSET_Z;
   const blendedSlope = state.segments.length > 0
@@ -492,13 +484,17 @@ function updateCameraDynamics(dt) {
   const targetLagX = state.gameState === STATE.PLAYING ? state.steerVisual * 0.085 : 0;
   state.cameraLagX = MathUtil.lerp(state.cameraLagX, targetLagX, expSmoothing(8.0, dt));
 
-  const smoothCurve = (state.gameState === STATE.PLAYING && state.segments.length > 0)
-    ? sampleTrackCurve(lookZ)
-    : 0;
-  const rollScale = reducedMotionQuery && reducedMotionQuery.matches ? 0.35 : 1.0;
-  const targetRoll = MathUtil.clamp(-smoothCurve * forwardRatio * 0.0042 * rollScale, -0.022, 0.022);
-  state.cameraRoll = MathUtil.lerp(state.cameraRoll, targetRoll, expSmoothing(6.0, dt));
-  if (Math.abs(state.cameraRoll) < 1e-6 && Math.abs(targetRoll) < 1e-6) {
+  if (getActiveRenderProfile().enableCameraRoll) {
+    const smoothCurve = (state.gameState === STATE.PLAYING && state.segments.length > 0)
+      ? sampleTrackCurve(lookZ)
+      : 0;
+    const rollScale = reducedMotionQuery && reducedMotionQuery.matches ? 0.35 : 1.0;
+    const targetRoll = MathUtil.clamp(-smoothCurve * forwardRatio * 0.0042 * rollScale, -0.022, 0.022);
+    state.cameraRoll = MathUtil.lerp(state.cameraRoll, targetRoll, expSmoothing(6.0, dt));
+    if (Math.abs(state.cameraRoll) < 1e-6 && Math.abs(targetRoll) < 1e-6) {
+      state.cameraRoll = 0;
+    }
+  } else {
     state.cameraRoll = 0;
   }
 }
@@ -509,9 +505,9 @@ export function updateSimulation(dt) {
     return;
   }
 
-  // Нормированный коэффициент частоты кадров (1.0 при 60 FPS) для независимости частиц от Гц экрана
   const step60 = dt * 60;
   const shakeScale = getMotionShakeScale();
+  const particlesEnabled = Boolean(state.settings.particlesEnabled);
   state.animClockMs += dt * 1000;
 
   state.bannerTimer = Math.max(0, state.bannerTimer - dt);
@@ -533,39 +529,40 @@ export function updateSimulation(dt) {
   // Демонстрационный автопилот на стартовом экране (или сцена аварии при поломке)
   if (state.gameState !== STATE.PLAYING) {
     if (state.gameState === STATE.GAMEOVER && state.gameMode !== 'circuit' && state.visualDamage >= MAX_HARDCORE_COLLISIONS) {
-      const hoodX = anchors.hoodX !== undefined ? anchors.hoodX : anchors.centerX;
-      const hoodW = anchors.hoodW || anchors.carW * 0.82;
-      if (Math.random() < 0.78 * step60) {
-        const offsetFrac = (Math.random() - 0.5) * 0.68;
-        spawnHoodParticles(
-          hoodX + offsetFrac * hoodW,
-          anchors.hoodY,
-          2,
-          Math.random() < 0.7 ? 'rgba(32, 30, 40, 0.85)' : 'rgba(95, 90, 108, 0.75)',
-          82,
-          125,
-          RANGE_WRECK_SMOKE_SIZE,
-          RANGE_WRECK_SMOKE_LIFE,
-          -28,
-          13,
-          offsetFrac * 24
-        );
+      if (particlesEnabled) {
+        const hoodX = anchors.hoodX !== undefined ? anchors.hoodX : anchors.centerX;
+        const hoodW = anchors.hoodW || anchors.carW * 0.82;
+        if (Math.random() < 0.78 * step60) {
+          const offsetFrac = (Math.random() - 0.5) * 0.68;
+          spawnHoodParticles(
+            hoodX + offsetFrac * hoodW,
+            anchors.hoodY,
+            2,
+            Math.random() < 0.7 ? 'rgba(32, 30, 40, 0.85)' : 'rgba(95, 90, 108, 0.75)',
+            82,
+            125,
+            RANGE_WRECK_SMOKE_SIZE,
+            RANGE_WRECK_SMOKE_LIFE,
+            -28,
+            13,
+            offsetFrac * 24
+          );
+        }
+        if (Math.random() < 0.28 * step60) {
+          spawnHoodParticles(
+            hoodX + (Math.random() - 0.5) * hoodW * 0.58,
+            anchors.hoodY,
+            2,
+            '#ffbe0b',
+            145,
+            110,
+            RANGE_WRECK_SPARK_SIZE,
+            RANGE_WRECK_SPARK_LIFE,
+            260,
+            0
+          );
+        }
       }
-      if (Math.random() < 0.28 * step60) {
-        spawnHoodParticles(
-          hoodX + (Math.random() - 0.5) * hoodW * 0.58,
-          anchors.hoodY,
-          2,
-          '#ffbe0b',
-          145,
-          110,
-          RANGE_WRECK_SPARK_SIZE,
-          RANGE_WRECK_SPARK_LIFE,
-          260,
-          0
-        );
-      }
-      // Разбитая машина реально стоит на полосе, поэтому трафик реагирует на неё
       updateTrafficOnly(dt, true);
       updateCameraDynamics(dt);
       audio.update(0, false, false, false);
@@ -575,7 +572,6 @@ export function updateSimulation(dt) {
     const demoSpeedRatio = 0.26;
     state.position = trackLength > 0 ? (state.position + MAX_SPEED * demoSpeedRatio * dt) % trackLength : 0;
     if (state.gameState === STATE.GAMEOVER) {
-      // Камера плавно возвращается к центру трассы, пока машина игрока остаётся стоять на месте
       state.playerX = MathUtil.lerp(state.playerX, 0, expSmoothing(1.4, dt));
     }
     if (segments.length > 0) {
@@ -639,8 +635,9 @@ export function updateSimulation(dt) {
   if (state.gameMode === 'circuit' && !isOffRoad && state.speed > MAX_SPEED * 0.55) {
     for (let i = 0; i < state.rivals.length; i++) {
       const r = state.rivals[i];
+      if (Math.abs(state.playerX - r.x / ROAD_WIDTH) >= 0.25) continue;
       const dz = getShortestTrackDz(playerWorldZBeforeMove, r.z, trackLength);
-      if (dz > SEGMENT_LENGTH * 0.85 && dz < SEGMENT_LENGTH * 4.75 && Math.abs(state.playerX - r.x / ROAD_WIDTH) < 0.25) {
+      if (dz > SEGMENT_LENGTH * 0.85 && dz < SEGMENT_LENGTH * 4.75) {
         state.isSlipstreaming = true;
         break;
       }
@@ -655,7 +652,7 @@ export function updateSimulation(dt) {
     ? MathUtil.clamp(state.visualDamage / MAX_HARDCORE_COLLISIONS, 0, 1)
     : 0;
 
-  if (state.gameMode !== 'circuit' && state.visualDamage > 0) {
+  if (particlesEnabled && state.gameMode !== 'circuit' && state.visualDamage > 0) {
     const showDamageSmoke = state.difficulty === 'hardcore' || state.visualDamage >= 3;
     if (showDamageSmoke) {
       const smokeChance = DAMAGE_SMOKE_CHANCE[Math.min(5, state.visualDamage)];
@@ -698,8 +695,10 @@ export function updateSimulation(dt) {
         state.engineMisfireCooldown = MathUtil.lerp(1.45, 0.32, heavyEngineDmg) * (0.65 + Math.random() * 0.7);
         if (state.visualDamage >= 4 && input.up && !input.down && Math.random() < 0.55) {
           audio.playBackfire();
-          const pipeX = Math.random() < 0.5 ? anchors.exhaustLeftX : anchors.exhaustRightX;
-          spawnParticles(pipeX, anchors.exhaustY, 3, '#ff7b00', 65, 45, RANGE_BACKFIRE_SIZE, RANGE_BACKFIRE_LIFE, 20);
+          if (particlesEnabled) {
+            const pipeX = Math.random() < 0.5 ? anchors.exhaustLeftX : anchors.exhaustRightX;
+            spawnParticles(pipeX, anchors.exhaustY, 3, '#ff7b00', 65, 45, RANGE_BACKFIRE_SIZE, RANGE_BACKFIRE_LIFE, 20);
+          }
         }
       }
     }
@@ -777,7 +776,6 @@ export function updateSimulation(dt) {
     }
   }
 
-  // Плавный инерционный сброс скорости при превышении лимита (перегрев или выход из слипстрима)
   if (state.speed > effectiveMaxSpeed) {
     const excessDecel = state.isOverheated ? MAX_SPEED * 0.42 : MAX_SPEED * 0.18;
     state.speed = Math.max(effectiveMaxSpeed, state.speed - excessDecel * dt);
@@ -804,7 +802,7 @@ export function updateSimulation(dt) {
         state.speed + OFF_ROAD_DECEL * (isCornerCut ? 1.85 : (isDeepCornerCut ? 1.35 : 1.0)) * dt
       );
     }
-    if (Math.abs(state.speed) > 40 && Math.random() < 0.65 * step60) {
+    if (particlesEnabled && Math.abs(state.speed) > 40 && Math.random() < 0.65 * step60) {
       const dustColor = state.gameMode === 'circuit' ? '#8f87a6' : '#c98a5b';
       spawnParticles(
         anchors.rearCenterX + (Math.random() - 0.5) * anchors.carW * 0.75,
@@ -844,7 +842,6 @@ export function updateSimulation(dt) {
     }
   }
 
-  // Центробежный снос вычисляется по интерполированной кривизне в средней точке шага движения
   const deltaZ = state.speed * dt;
   const midStepCurve = segments.length > 0
     ? sampleTrackCurve(playerFocusZBeforeMove + deltaZ * 0.5)
@@ -865,7 +862,7 @@ export function updateSimulation(dt) {
     if (Math.abs(state.playerVX) < 0.01) state.playerVX = 0;
   }
 
-  // 4. Продольное перемещение по трассе (выполняем до проверки отбойника, чтобы учитывать новый сегмент)
+  // 4. Продольное перемещение по трассе
   const prevNetForwardZ = state.netForwardZ;
   const prevProgressZ = state.playerProgressZ;
   const oldPlayerSeg = currentSeg;
@@ -874,7 +871,7 @@ export function updateSimulation(dt) {
 
   const activeRailSeg = findSegment(state.position + PLAYER_Z + PLAYER_CENTER_OFFSET_Z) || currentSeg;
 
-  // Двусторонняя физика защитных отбойников без 1-кадрового рывка камеры на скошенных заходах
+  // Двусторонняя физика защитных отбойников
   if (state.gameMode === 'circuit' && state.difficulty === 'arcade' && activeRailSeg) {
     const railInnerEdge = 1.15;
     const railOuterEdge = 1.21;
@@ -893,13 +890,11 @@ export function updateSimulation(dt) {
       let hitRail = false;
 
       if (prevSideX <= innerLimit + 0.02) {
-        // Штатное удержание внутри полотна без проникновения сквозь внутреннюю грань барьера
         if (currSideX > innerLimit) {
           state.playerX = side * innerLimit;
           hitRail = true;
         }
       } else if (prevSideX <= rampCaptureLimit) {
-        // Плавный сгон со скошенного начала барьера внутрь полосы без мгновенного скачка камеры
         const maxSlideStep = 2.4 * dt;
         const targetSideX = Math.max(innerLimit, prevSideX - maxSlideStep);
         if (currSideX > targetSideX) {
@@ -907,7 +902,6 @@ export function updateSimulation(dt) {
           hitRail = true;
         }
       } else {
-        // Игрок оказался глубоко за пределами трассы до начала барьера: держим внешнюю грань без телепортации внутрь
         if (currSideX < outerLimit) {
           state.playerX = side * outerLimit;
           if (side * state.playerVX < 0) {
@@ -925,7 +919,7 @@ export function updateSimulation(dt) {
         const scrapeIntensity = MathUtil.clamp(Math.abs(state.speed) / (MAX_SPEED * 0.5), 0, 1);
         state.impactShake = Math.max(state.impactShake, 0.16 * scrapeIntensity * shakeScale);
         if (Math.abs(state.speed) > 35) {
-          if (Math.random() < Math.min(1, 0.9 * step60)) {
+          if (particlesEnabled && Math.random() < Math.min(1, 0.9 * step60)) {
             spawnParticles(
               anchors.rearCenterX + side * carHalfScreenW,
               anchors.rearCenterY,
@@ -946,7 +940,7 @@ export function updateSimulation(dt) {
     }
   }
 
-  // В городском кольце край тротуара ограничен сплошной линией фасадов зданий с тактильным скрежетом и искрами
+  // Линия фасадов зданий в городском кольце
   if (state.gameMode === 'circuit' && Math.abs(state.playerX) > maxLateralX) {
     const wallSide = state.playerX > 0 ? 1 : -1;
     state.playerX = wallSide * maxLateralX;
@@ -957,7 +951,7 @@ export function updateSimulation(dt) {
     if (Math.abs(state.speed) > 40) {
       const scrapeIntensity = MathUtil.clamp(Math.abs(state.speed) / (MAX_SPEED * 0.55), 0, 1);
       state.impactShake = Math.max(state.impactShake, 0.14 * scrapeIntensity * shakeScale);
-      if (Math.random() < Math.min(1, 0.75 * step60)) {
+      if (particlesEnabled && Math.random() < Math.min(1, 0.75 * step60)) {
         spawnParticles(
           anchors.rearCenterX + wallSide * anchors.carW * 0.48,
           anchors.rearCenterY,
@@ -992,53 +986,54 @@ export function updateSimulation(dt) {
     const skidAlpha = MathUtil.clamp(0.46 + forwardSpeedRatio * 0.42, 0.46, 0.88);
     recordSkidMarks(rearTireWorldZ, state.playerX, skidAlpha, Math.max(24, deltaZ));
 
-    const currentForwardKmh = (Math.max(0, state.speed) / MAX_SPEED) * BASE_MAX_KMH;
-    const minSmokeKmh = GAME_CONFIG.playerVisuals.tireSmokeMinKmh;
-    if (currentForwardKmh >= minSmokeKmh) {
-      const smokeRatio = MathUtil.clamp(
-        (currentForwardKmh - minSmokeKmh) / Math.max(1, BASE_MAX_KMH - minSmokeKmh),
-        0,
-        1
-      );
-
-      // Частотно-независимая генерация дыма с предрасчитанной палитрой цветов (0 аллокаций строк и массивов)
-      const exactPuffs = (0.35 + smokeRatio * 3.15) * step60;
-      const basePuffs = Math.floor(exactPuffs);
-      const extraPuffChance = exactPuffs - basePuffs;
-
-      const paletteIdx = Math.round(smokeRatio * SMOKE_ALPHA_STEPS);
-      const lightSmokeColor = TIRE_SMOKE_LIGHT_COLORS[paletteIdx];
-      const midSmokeColor = TIRE_SMOKE_MID_COLORS[paletteIdx];
-
-      _dynSizeRange[0] = 4 + smokeRatio * 4;
-      _dynSizeRange[1] = 7 + smokeRatio * 12;
-      _dynLifeRange[0] = 0.24 + smokeRatio * 0.14;
-      _dynLifeRange[1] = 0.42 + smokeRatio * 0.34;
-      const vxSpread = 45 + smokeRatio * 85;
-      const vyBase = 32 + smokeRatio * 60;
-      const expandRate = 8 + smokeRatio * 10;
-
-      for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
-        const puffsForWheel = basePuffs + (Math.random() < extraPuffChance ? 1 : 0);
-        if (puffsForWheel <= 0) continue;
-
-        const wx = sideIdx === 0 ? anchors.leftWheelX : anchors.rightWheelX;
-        const wy = sideIdx === 0 ? anchors.leftWheelY : anchors.rightWheelY;
-        const outwardBias = sideIdx === 0 ? -18 : 18;
-        const chosenColor = ((sideIdx + (Math.random() < 0.5 ? 0 : 1)) & 1) === 0 ? lightSmokeColor : midSmokeColor;
-
-        spawnParticles(
-          wx + outwardBias * (0.25 + smokeRatio * 0.25),
-          wy,
-          puffsForWheel,
-          chosenColor,
-          vxSpread,
-          vyBase,
-          _dynSizeRange,
-          _dynLifeRange,
-          -28,
-          expandRate
+    if (particlesEnabled) {
+      const currentForwardKmh = (Math.max(0, state.speed) / MAX_SPEED) * BASE_MAX_KMH;
+      const minSmokeKmh = GAME_CONFIG.playerVisuals.tireSmokeMinKmh;
+      if (currentForwardKmh >= minSmokeKmh) {
+        const smokeRatio = MathUtil.clamp(
+          (currentForwardKmh - minSmokeKmh) / Math.max(1, BASE_MAX_KMH - minSmokeKmh),
+          0,
+          1
         );
+
+        const exactPuffs = (0.35 + smokeRatio * 3.15) * step60;
+        const basePuffs = Math.floor(exactPuffs);
+        const extraPuffChance = exactPuffs - basePuffs;
+
+        const paletteIdx = Math.round(smokeRatio * SMOKE_ALPHA_STEPS);
+        const lightSmokeColor = TIRE_SMOKE_LIGHT_COLORS[paletteIdx];
+        const midSmokeColor = TIRE_SMOKE_MID_COLORS[paletteIdx];
+
+        _dynSizeRange[0] = 4 + smokeRatio * 4;
+        _dynSizeRange[1] = 7 + smokeRatio * 12;
+        _dynLifeRange[0] = 0.24 + smokeRatio * 0.14;
+        _dynLifeRange[1] = 0.42 + smokeRatio * 0.34;
+        const vxSpread = 45 + smokeRatio * 85;
+        const vyBase = 32 + smokeRatio * 60;
+        const expandRate = 8 + smokeRatio * 10;
+
+        for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
+          const puffsForWheel = basePuffs + (Math.random() < extraPuffChance ? 1 : 0);
+          if (puffsForWheel <= 0) continue;
+
+          const wx = sideIdx === 0 ? anchors.leftWheelX : anchors.rightWheelX;
+          const wy = sideIdx === 0 ? anchors.leftWheelY : anchors.rightWheelY;
+          const outwardBias = sideIdx === 0 ? -18 : 18;
+          const chosenColor = ((sideIdx + (Math.random() < 0.5 ? 0 : 1)) & 1) === 0 ? lightSmokeColor : midSmokeColor;
+
+          spawnParticles(
+            wx + outwardBias * (0.25 + smokeRatio * 0.25),
+            wy,
+            puffsForWheel,
+            chosenColor,
+            vxSpread,
+            vyBase,
+            _dynSizeRange,
+            _dynLifeRange,
+            -28,
+            expandRate
+          );
+        }
       }
     }
   } else {
@@ -1057,20 +1052,32 @@ export function updateSimulation(dt) {
   maintainTrafficDensity();
   updateTrafficOnly(dt, true);
 
-  // 6. Непрерывные (swept) коллизии с машинами (разделение по минимальной оси проникновения без боковых телепортов)
+  // 6. Непрерывные (swept) коллизии с машинами (быстрая отсечка по X до расчёта Z и линейный кэш проверенных авто)
   const playerLatVelNorm = dt > 0 ? (state.playerX - prevPlayerX) / dt : 0;
   let playerWorldZ = getPlayerWorldZ();
   const collisionCenterSeg = findSegment(playerWorldZ);
-  if (collisionCenterSeg) {
+  if (collisionCenterSeg && segments.length > 0) {
+    const totalSegs = segments.length;
     const scanSpan = Math.max(3, Math.ceil((Math.abs(state.speed) * dt + MAX_SPEED * dt) / SEGMENT_LENGTH) + 2);
-    _checkedCars.clear();
+    _checkedCars.length = 0;
+
+    let segIdx = (collisionCenterSeg.index - scanSpan) % totalSegs;
+    if (segIdx < 0) segIdx += totalSegs;
+
     for (let offset = -scanSpan; offset <= scanSpan; offset++) {
-      const segIdx = (collisionCenterSeg.index + offset + segments.length) % segments.length;
-      const seg = segments[segIdx];
-      for (let i = 0; i < seg.cars.length; i++) {
-        const car = seg.cars[i];
-        if (_checkedCars.has(car)) continue;
-        _checkedCars.add(car);
+      const segCars = segments[segIdx].cars;
+      segIdx++;
+      if (segIdx >= totalSegs) segIdx = 0;
+
+      if (segCars.length === 0) continue;
+
+      for (let i = 0; i < segCars.length; i++) {
+        const car = segCars[i];
+        if (_checkedCars.length > 0 && _checkedCars.indexOf(car) !== -1) continue;
+        _checkedCars.push(car);
+
+        const carNormX = car.x / ROAD_WIDTH;
+        if (!MathUtil.overlap(state.playerX, PLAYER_WIDTH_NORM, carNormX, car.w, 0.90)) continue;
 
         const baseBlockDistZ = ((PLAYER_LEN_Z + (car.lenZ || SEGMENT_LENGTH * 1.3)) * 0.5) * 0.88;
         const dz = getShortestTrackDz(playerWorldZ, car.z, trackLength);
@@ -1081,98 +1088,91 @@ export function updateSimulation(dt) {
         const maxDz = Math.max(prevDz, dz);
 
         if (maxDz > -baseBlockDistZ && minDz < baseBlockDistZ) {
-          const carNormX = car.x / ROAD_WIDTH;
-          if (MathUtil.overlap(state.playerX, PLAYER_WIDTH_NORM, carNormX, car.w, 0.90)) {
-            const dx = state.playerX - carNormX;
-            const absDx = Math.abs(dx);
-            const combinedHalfW = (PLAYER_WIDTH_NORM + car.w) * 0.5;
-            const halfSpanX = combinedHalfW * 0.90;
-            const overlapRatio = absDx / Math.max(0.01, combinedHalfW);
-            const penXNorm = Math.max(0, (halfSpanX - absDx) / Math.max(0.01, halfSpanX));
-            const penZNorm = Math.max(0, (baseBlockDistZ - Math.abs(dz)) / baseBlockDistZ);
-            const pushSign = dx >= 0 ? 1 : -1;
-            const wasAhead = prevDz > 12;
+          const dx = state.playerX - carNormX;
+          const absDx = Math.abs(dx);
+          const combinedHalfW = (PLAYER_WIDTH_NORM + car.w) * 0.5;
+          const halfSpanX = combinedHalfW * 0.90;
+          const overlapRatio = absDx / Math.max(0.01, combinedHalfW);
+          const penXNorm = Math.max(0, (halfSpanX - absDx) / Math.max(0.01, halfSpanX));
+          const penZNorm = Math.max(0, (baseBlockDistZ - Math.abs(dz)) / baseBlockDistZ);
+          const pushSign = dx >= 0 ? 1 : -1;
+          const wasAhead = prevDz > 12;
 
-            // Разделяем продольную и реальную поперечную скорость сближения (исключает боковой выброс на заднем ходу и спам в упоре)
-            const absRelVelZ = Math.abs(relVelZ);
-            const carLatVelNorm = (car.latVel || 0) / ROAD_WIDTH + (car.vx || 0);
-            const relLatVelNorm = Math.abs(playerLatVelNorm - carLatVelNorm);
-            const hasMeaningfulImpact = absRelVelZ > MAX_SPEED * 0.012 || relLatVelNorm > 0.15;
+          const absRelVelZ = Math.abs(relVelZ);
+          const carLatVelNorm = (car.latVel || 0) / ROAD_WIDTH + (car.vx || 0);
+          const relLatVelNorm = Math.abs(playerLatVelNorm - carLatVelNorm);
+          const hasMeaningfulImpact = absRelVelZ > MAX_SPEED * 0.012 || relLatVelNorm > 0.15;
 
-            const longBounceScale = MathUtil.clamp(absRelVelZ / (MAX_SPEED * 0.55), 0, 1.25);
-            const sideBounceScale = state.speed <= 0
-              ? MathUtil.clamp(relLatVelNorm / 2.4, 0.04, 0.22)
-              : MathUtil.clamp(
-                  (Math.abs(state.speed) / (MAX_SPEED * 0.60)) * (0.35 + 0.65 * Math.min(1, relLatVelNorm / 1.4)),
-                  0.08,
-                  1.15
-                );
+          const longBounceScale = MathUtil.clamp(absRelVelZ / (MAX_SPEED * 0.55), 0, 1.25);
+          const sideBounceScale = state.speed <= 0
+            ? MathUtil.clamp(relLatVelNorm / 2.4, 0.04, 0.22)
+            : MathUtil.clamp(
+                (Math.abs(state.speed) / (MAX_SPEED * 0.60)) * (0.35 + 0.65 * Math.min(1, relLatVelNorm / 1.4)),
+                0.08,
+                1.15
+              );
 
-            // Контакт с машиной позади (игрок сдаёт назад центрально/углом бампера ИЛИ машину игрока догоняют сзади):
-            // всегда разрешается вдоль оси Z без искусственного сброса в боковую ветку при overlapRatio >= 0.72 или state.speed === 0
-            const isRearContact =
-              (dz < 0 || prevDz < -12) &&
-              !wasAhead &&
-              (prevDz <= -baseBlockDistZ * 0.76 || (dz < -baseBlockDistZ * 0.42 && penZNorm <= penXNorm + 0.10));
+          const isRearContact =
+            (dz < 0 || prevDz < -12) &&
+            !wasAhead &&
+            (prevDz <= -baseBlockDistZ * 0.76 || (dz < -baseBlockDistZ * 0.42 && penZNorm <= penXNorm + 0.10));
 
-            if (car.isRival) {
-              const isRivalFrontBump =
-                !isRearContact &&
-                overlapRatio < 0.74 &&
-                (prevDz >= baseBlockDistZ * 0.78 || (dz > baseBlockDistZ * 0.55 && state.speed > car.speed));
+          if (car.isRival) {
+            const isRivalFrontBump =
+              !isRearContact &&
+              overlapRatio < 0.74 &&
+              (prevDz >= baseBlockDistZ * 0.78 || (dz > baseBlockDistZ * 0.55 && state.speed > car.speed));
+
+            if (isRivalFrontBump) {
+              const penetration = Math.min(baseBlockDistZ * 2.2, Math.max(0, baseBlockDistZ - dz));
+              shiftPlayerZ(-penetration, trackLength);
+              playerWorldZ = getPlayerWorldZ();
+            } else if (isRearContact) {
+              const penetration = Math.min(baseBlockDistZ * 2.2, Math.max(0, baseBlockDistZ + dz));
+              if (car.speed > Math.max(0, state.speed) + 10) {
+                const playerPushZ = penetration * 0.40;
+                const rivalBackZ = penetration - playerPushZ + 4;
+                shiftPlayerZ(playerPushZ, trackLength);
+                playerWorldZ = getPlayerWorldZ();
+                car.z = MathUtil.wrap(car.z - rivalBackZ, trackLength);
+                car.progressZ -= rivalBackZ;
+                moveCarToSegment(car);
+
+                const prevCarSpeed = car.speed;
+                state.speed = Math.max(0, state.speed, Math.min(MAX_SPEED * 0.36, prevCarSpeed * 0.26));
+                car.speed = Math.min(prevCarSpeed * GAME_CONFIG.circuit.rearBumpSlowdownRatio, Math.max(0, state.speed * 0.92));
+              } else {
+                shiftPlayerZ(penetration, trackLength);
+                playerWorldZ = getPlayerWorldZ();
+                if (state.speed < 0) state.speed = 0;
+              }
+            } else {
+              const minSepX = combinedHalfW * 0.904;
+              state.playerX = MathUtil.clamp(carNormX + pushSign * minSepX, -maxLateralX, maxLateralX);
+              if (state.speed < 0) {
+                state.playerVX = 0;
+                state.speed *= 0.75;
+              }
+            }
+
+            if (car.hitCooldown <= 0 && hasMeaningfulImpact) {
+              const isLongitudinal = isRivalFrontBump || isRearContact;
+              const activeScale = isLongitudinal ? longBounceScale : sideBounceScale;
+              car.hitCooldown = 0.35;
+              state.impactShake = Math.max(state.impactShake, 0.65 * MathUtil.clamp(activeScale, 0.12, 1.0) * shakeScale);
+              audio.playCrash(MathUtil.clamp(0.65 * Math.max(0.25, activeScale), 0.18, 0.85));
 
               if (isRivalFrontBump) {
-                const penetration = Math.min(baseBlockDistZ * 2.2, Math.max(0, baseBlockDistZ - dz));
-                shiftPlayerZ(-penetration, trackLength);
-                playerWorldZ = getPlayerWorldZ();
-              } else if (isRearContact) {
-                const penetration = Math.min(baseBlockDistZ * 2.2, Math.max(0, baseBlockDistZ + dz));
-                if (car.speed > Math.max(0, state.speed) + 10) {
-                  // Соперник накатывает сзади: разводим оба болида вдоль трассы и передаём импульс вперёд без сдвига по X
-                  const playerPushZ = penetration * 0.40;
-                  const rivalBackZ = penetration - playerPushZ + 4;
-                  shiftPlayerZ(playerPushZ, trackLength);
-                  playerWorldZ = getPlayerWorldZ();
-                  car.z = MathUtil.wrap(car.z - rivalBackZ, trackLength);
-                  car.progressZ -= rivalBackZ;
-                  moveCarToSegment(car);
-
-                  const prevCarSpeed = car.speed;
-                  state.speed = Math.max(0, state.speed, Math.min(MAX_SPEED * 0.36, prevCarSpeed * 0.26));
-                  car.speed = Math.min(prevCarSpeed * GAME_CONFIG.circuit.rearBumpSlowdownRatio, Math.max(0, state.speed * 0.92));
-                } else {
-                  // Игрок сам упёрся задним ходом в соперника: жёсткая остановка строго вдоль Z
-                  shiftPlayerZ(penetration, trackLength);
-                  playerWorldZ = getPlayerWorldZ();
-                  if (state.speed < 0) state.speed = 0;
-                }
-              } else {
-                // Чистое боковое касание бортами: точный вынос к границе касания (0.904 вместо 0.92) без скачка
-                const minSepX = combinedHalfW * 0.904;
-                state.playerX = MathUtil.clamp(carNormX + pushSign * minSepX, -maxLateralX, maxLateralX);
-                if (state.speed < 0) {
-                  state.playerVX = 0;
-                  state.speed *= 0.75;
-                }
+                car.speed = Math.min(MAX_SPEED * 0.995, Math.max(car.speed, state.speed * 0.96));
+                state.speed = Math.min(state.speed * GAME_CONFIG.circuit.rearBumpSlowdownRatio, car.speed * 0.96);
+                state.playerVX += dx * 1.15 * longBounceScale;
+              } else if (!isRearContact && state.speed > 0) {
+                state.speed *= GAME_CONFIG.circuit.impactSlowdownRatio;
+                state.playerVX += pushSign * 0.95 * sideBounceScale;
+                car.vx -= pushSign * 0.80 * sideBounceScale;
               }
 
-              if (car.hitCooldown <= 0 && hasMeaningfulImpact) {
-                const isLongitudinal = isRivalFrontBump || isRearContact;
-                const activeScale = isLongitudinal ? longBounceScale : sideBounceScale;
-                car.hitCooldown = 0.35;
-                state.impactShake = Math.max(state.impactShake, 0.65 * MathUtil.clamp(activeScale, 0.12, 1.0) * shakeScale);
-                audio.playCrash(MathUtil.clamp(0.65 * Math.max(0.25, activeScale), 0.18, 0.85));
-
-                if (isRivalFrontBump) {
-                  car.speed = Math.min(MAX_SPEED * 0.995, Math.max(car.speed, state.speed * 0.96));
-                  state.speed = Math.min(state.speed * GAME_CONFIG.circuit.rearBumpSlowdownRatio, car.speed * 0.96);
-                  state.playerVX += dx * 1.15 * longBounceScale;
-                } else if (!isRearContact && state.speed > 0) {
-                  state.speed *= GAME_CONFIG.circuit.impactSlowdownRatio;
-                  state.playerVX += pushSign * 0.95 * sideBounceScale;
-                  car.vx -= pushSign * 0.80 * sideBounceScale;
-                }
-
+              if (particlesEnabled) {
                 const sparkCount = Math.round(10 * MathUtil.clamp(activeScale, 0, 1));
                 if (sparkCount > 0) {
                   const sparkX = isRearContact
@@ -1191,111 +1191,110 @@ export function updateSimulation(dt) {
                   );
                 }
               }
-              continue;
             }
+            continue;
+          }
 
-            const preImpactPlayerSpeed = state.speed;
-            const impactSpeedKmh = Math.round((Math.abs(preImpactPlayerSpeed) / MAX_SPEED) * BASE_MAX_KMH);
-            const isFrontalHit = overlapRatio < 0.65;
-            const isHeadOn = !isRearContact && car.dir === -1 && (dz > 12 || wasAhead) && isFrontalHit;
-            const isRearEnd =
-              !isRearContact &&
-              car.dir === 1 &&
-              overlapRatio < 0.74 &&
-              (prevDz >= baseBlockDistZ * 0.78 || (dz > baseBlockDistZ * 0.55 && state.speed > car.speed));
-            const hitSide = dx > 0.03 ? 'left' : (dx < -0.03 ? 'right' : 'center');
-            const hitZone = isRearContact ? 'rear' : ((isHeadOn || isRearEnd) ? 'front' : 'side');
+          const preImpactPlayerSpeed = state.speed;
+          const impactSpeedKmh = Math.round((Math.abs(preImpactPlayerSpeed) / MAX_SPEED) * BASE_MAX_KMH);
+          const isFrontalHit = overlapRatio < 0.65;
+          const isHeadOn = !isRearContact && car.dir === -1 && (dz > 12 || wasAhead) && isFrontalHit;
+          const isRearEnd =
+            !isRearContact &&
+            car.dir === 1 &&
+            overlapRatio < 0.74 &&
+            (prevDz >= baseBlockDistZ * 0.78 || (dz > baseBlockDistZ * 0.55 && state.speed > car.speed));
+          const hitSide = dx > 0.03 ? 'left' : (dx < -0.03 ? 'right' : 'center');
+          const hitZone = isRearContact ? 'rear' : ((isHeadOn || isRearEnd) ? 'front' : 'side');
 
-            if (isHeadOn || isRearEnd) {
-              const penetration = Math.min(baseBlockDistZ * 2.2, Math.max(0, baseBlockDistZ - dz));
-              shiftPlayerZ(-penetration, trackLength);
+          if (isHeadOn || isRearEnd) {
+            const penetration = Math.min(baseBlockDistZ * 2.2, Math.max(0, baseBlockDistZ - dz));
+            shiftPlayerZ(-penetration, trackLength);
+            playerWorldZ = getPlayerWorldZ();
+            const carForwardVel = Math.max(0, carVelZ);
+            if (state.speed > carForwardVel) {
+              state.speed = isHeadOn ? 0 : carForwardVel;
+            }
+          } else if (isRearContact) {
+            const penetration = Math.min(baseBlockDistZ * 2.2, Math.max(0, baseBlockDistZ + dz));
+            if (car.dir === 1 && car.speed > Math.max(0, state.speed) + 10) {
+              const playerPushZ = penetration * 0.40;
+              const carBackZ = penetration - playerPushZ + 4;
+              shiftPlayerZ(playerPushZ, trackLength);
               playerWorldZ = getPlayerWorldZ();
-              const carForwardVel = Math.max(0, carVelZ);
-              if (state.speed > carForwardVel) {
-                state.speed = isHeadOn ? 0 : carForwardVel;
-              }
-            } else if (isRearContact) {
-              const penetration = Math.min(baseBlockDistZ * 2.2, Math.max(0, baseBlockDistZ + dz));
-              if (car.dir === 1 && car.speed > Math.max(0, state.speed) + 10) {
-                // Попутный автомобиль упёрся в задний бампер игрока: разводим по оси Z и гасим скорость трафика без телепорта вбок
-                const playerPushZ = penetration * 0.40;
-                const carBackZ = penetration - playerPushZ + 4;
-                shiftPlayerZ(playerPushZ, trackLength);
-                playerWorldZ = getPlayerWorldZ();
-                car.z = MathUtil.wrap(car.z - carBackZ, trackLength);
-                moveCarToSegment(car);
+              car.z = MathUtil.wrap(car.z - carBackZ, trackLength);
+              moveCarToSegment(car);
 
-                const prevCarSpeed = car.speed;
-                state.speed = Math.max(0, state.speed, Math.min(MAX_SPEED * 0.22, prevCarSpeed * 0.20));
-                car.speed = Math.min(prevCarSpeed * 0.30, Math.max(0, state.speed * 0.85));
-                car.braking = true;
-                car.damagedByPlayer = true;
-                car.brakeForce = MAX_SPEED * 0.85;
-                car.targetX = car.x;
-              } else {
-                // Игрок упёрся задним ходом в стоящую/уходящую машину: чистый продольный упор по Z
-                shiftPlayerZ(penetration, trackLength);
-                playerWorldZ = getPlayerWorldZ();
-                if (state.speed < 0) state.speed = 0;
+              const prevCarSpeed = car.speed;
+              state.speed = Math.max(0, state.speed, Math.min(MAX_SPEED * 0.22, prevCarSpeed * 0.20));
+              car.speed = Math.min(prevCarSpeed * 0.30, Math.max(0, state.speed * 0.85));
+              car.braking = true;
+              car.damagedByPlayer = true;
+              car.brakeForce = MAX_SPEED * 0.85;
+              car.targetX = car.x;
+            } else {
+              shiftPlayerZ(penetration, trackLength);
+              playerWorldZ = getPlayerWorldZ();
+              if (state.speed < 0) state.speed = 0;
+            }
+          } else {
+            const minSepX = combinedHalfW * 0.904;
+            state.playerX = MathUtil.clamp(carNormX + pushSign * minSepX, -maxLateralX, maxLateralX);
+            if (state.speed < 0) {
+              state.playerVX = 0;
+              state.speed *= 0.75;
+            } else if (car.dir === -1 && state.speed > 0) {
+              state.speed *= 0.72;
+            }
+          }
+
+          if (car.hitCooldown <= 0 && hasMeaningfulImpact) {
+            const isLongitudinal = isHeadOn || isRearEnd || isRearContact;
+            const activeScale = isLongitudinal ? longBounceScale : sideBounceScale;
+            car.hitCooldown = 1.5;
+            state.impactShake = Math.max(state.impactShake, MathUtil.clamp(activeScale, 0.14, 1.0) * shakeScale);
+
+            if (isHeadOn) {
+              audio.playCrash(MathUtil.clamp(1.35 * Math.max(0.3, longBounceScale), 0.35, 1.35));
+              car.speed = 0;
+              car.braking = true;
+              car.damagedByPlayer = true;
+              car.targetX = car.x;
+              state.speed = 0;
+              state.playerVX += pushSign * (0.85 + overlapRatio * 0.95) * longBounceScale;
+            } else if (isRearEnd) {
+              audio.playCrash(MathUtil.clamp(1.0 * Math.max(0.25, longBounceScale), 0.25, 1.05));
+              car.braking = true;
+              car.damagedByPlayer = true;
+              car.brakeForce = MAX_SPEED * 0.65;
+              car.targetX = car.x;
+              if (car.dir === 1) {
+                state.speed = Math.min(state.speed, Math.max(0, car.speed * 0.75));
+              }
+              state.playerVX += pushSign * Math.max(0.95, absDx * 1.9) * longBounceScale;
+            } else if (isRearContact) {
+              audio.playCrash(MathUtil.clamp(0.60 * Math.max(0.22, longBounceScale), 0.18, 0.75));
+              car.braking = true;
+              car.damagedByPlayer = true;
+              car.brakeForce = MAX_SPEED * 0.85;
+              car.targetX = car.x;
+              if (car.dir === -1) {
+                car.speed = 0;
               }
             } else {
-              // Боковое притирание: точный вынос на границу 0.904 и отсутствие бокового броска при заднем ходе
-              const minSepX = combinedHalfW * 0.904;
-              state.playerX = MathUtil.clamp(carNormX + pushSign * minSepX, -maxLateralX, maxLateralX);
-              if (state.speed < 0) {
-                state.playerVX = 0;
-                state.speed *= 0.75;
-              } else if (car.dir === -1 && state.speed > 0) {
-                state.speed *= 0.72;
+              audio.playCrash(MathUtil.clamp(0.75 * Math.max(0.22, sideBounceScale), 0.18, 0.85));
+              car.braking = true;
+              car.damagedByPlayer = true;
+              car.brakeForce = MAX_SPEED * 0.65;
+              if (preImpactPlayerSpeed > 0) {
+                state.speed *= 0.80;
+                state.playerVX += pushSign * 1.25 * sideBounceScale;
+                car.x = MathUtil.clamp(car.x - pushSign * 110 * sideBounceScale, -ROAD_WIDTH * 0.82, ROAD_WIDTH * 0.82);
               }
+              car.targetX = car.x;
             }
 
-            if (car.hitCooldown <= 0 && hasMeaningfulImpact) {
-              const isLongitudinal = isHeadOn || isRearEnd || isRearContact;
-              const activeScale = isLongitudinal ? longBounceScale : sideBounceScale;
-              car.hitCooldown = 1.5;
-              state.impactShake = Math.max(state.impactShake, MathUtil.clamp(activeScale, 0.14, 1.0) * shakeScale);
-
-              if (isHeadOn) {
-                audio.playCrash(MathUtil.clamp(1.35 * Math.max(0.3, longBounceScale), 0.35, 1.35));
-                car.speed = 0;
-                car.braking = true;
-                car.damagedByPlayer = true;
-                car.targetX = car.x;
-                state.speed = 0;
-                state.playerVX += pushSign * (0.85 + overlapRatio * 0.95) * longBounceScale;
-              } else if (isRearEnd) {
-                audio.playCrash(MathUtil.clamp(1.0 * Math.max(0.25, longBounceScale), 0.25, 1.05));
-                car.braking = true;
-                car.damagedByPlayer = true;
-                car.brakeForce = MAX_SPEED * 0.65;
-                car.targetX = car.x;
-                if (car.dir === 1) {
-                  state.speed = Math.min(state.speed, Math.max(0, car.speed * 0.75));
-                }
-                state.playerVX += pushSign * Math.max(0.95, absDx * 1.9) * longBounceScale;
-              } else if (isRearContact) {
-                audio.playCrash(MathUtil.clamp(0.60 * Math.max(0.22, longBounceScale), 0.18, 0.75));
-                car.braking = true;
-                car.damagedByPlayer = true;
-                car.brakeForce = MAX_SPEED * 0.85;
-                car.targetX = car.x;
-                if (car.dir === -1) {
-                  car.speed = 0;
-                }
-              } else {
-                audio.playCrash(MathUtil.clamp(0.75 * Math.max(0.22, sideBounceScale), 0.18, 0.85));
-                car.braking = true;
-                car.damagedByPlayer = true;
-                car.brakeForce = MAX_SPEED * 0.65;
-                if (preImpactPlayerSpeed > 0) {
-                  state.speed *= 0.80;
-                  state.playerVX += pushSign * 1.25 * sideBounceScale;
-                  car.x = MathUtil.clamp(car.x - pushSign * 110 * sideBounceScale, -ROAD_WIDTH * 0.82, ROAD_WIDTH * 0.82);
-                }
-                car.targetX = car.x;
-              }
-
+            if (particlesEnabled) {
               const sparkCount = Math.round(14 * MathUtil.clamp(activeScale, 0, 1));
               if (sparkCount > 0) {
                 const sparkX = isRearContact
@@ -1313,26 +1312,26 @@ export function updateSimulation(dt) {
                   RANGE_CRASH_SPARK_LIFE
                 );
               }
+            }
 
-              _hitContext.side = hitSide;
-              _hitContext.zone = hitZone;
-              const isOncomingCar = car.dir === -1;
-              if (isOncomingCar) {
-                if (!isHeadOn) {
-                  if (registerCollision(1, t('goCarWrecked'), _hitContext)) return;
-                } else {
-                  const instantWreckKmh = GAME_CONFIG.gameplay.headOnInstantWreckKmh;
-                  const oncomingDmg = impactSpeedKmh >= instantWreckKmh
-                    ? MAX_HARDCORE_COLLISIONS
-                    : Math.max(1, Math.floor(impactSpeedKmh / 20));
-                  const fatalMsg = impactSpeedKmh >= instantWreckKmh
-                    ? t('goHeadOnWreck', { kmh: impactSpeedKmh })
-                    : t('goCarWrecked');
-                  if (registerCollision(oncomingDmg, fatalMsg, _hitContext)) return;
-                }
-              } else {
+            _hitContext.side = hitSide;
+            _hitContext.zone = hitZone;
+            const isOncomingCar = car.dir === -1;
+            if (isOncomingCar) {
+              if (!isHeadOn) {
                 if (registerCollision(1, t('goCarWrecked'), _hitContext)) return;
+              } else {
+                const instantWreckKmh = GAME_CONFIG.gameplay.headOnInstantWreckKmh;
+                const oncomingDmg = impactSpeedKmh >= instantWreckKmh
+                  ? MAX_HARDCORE_COLLISIONS
+                  : Math.max(1, Math.floor(impactSpeedKmh / 20));
+                const fatalMsg = impactSpeedKmh >= instantWreckKmh
+                  ? t('goHeadOnWreck', { kmh: impactSpeedKmh })
+                  : t('goCarWrecked');
+                if (registerCollision(oncomingDmg, fatalMsg, _hitContext)) return;
               }
+            } else {
+              if (registerCollision(1, t('goCarWrecked'), _hitContext)) return;
             }
           }
         }
@@ -1351,7 +1350,6 @@ export function updateSimulation(dt) {
       state.distanceMeters += newForwardDelta / WORLD_UNITS_PER_METER;
     }
 
-    // Засекаем фактическое начало 1-го круга в момент пересечения линии старта (без лишних 13м решётки)
     if (prevProgressZ < 0 && state.playerProgressZ >= 0) {
       state.currentLapStartTime = state.raceElapsedTime;
     }
@@ -1441,12 +1439,11 @@ export function updateSimulation(dt) {
     }
   }
 
-  // 8. Коллизии с придорожными объектами (на заднем ходу — непрерывный продольный упор по Z без телепортации в сторону)
+  // 8. Коллизии с придорожными объектами
   const isReverseObstacleMove = state.speed < 0 || netFrameDz < 0;
   if (newPlayerSeg && Math.abs(state.playerX) > 1.05 && (isReverseObstacleMove || state.spriteHitCooldown <= 0)) {
     const totalSegs = segments.length;
     _segIndicesToCheck.length = 0;
-    _visitedSegs.clear();
 
     if (oldPlayerSeg && netFrameDz !== 0) {
       const dirStep = netFrameDz > 0 ? 1 : -1;
@@ -1480,7 +1477,6 @@ export function updateSimulation(dt) {
 
       for (let i = 0; i < seg.sprites.length; i++) {
         const sp = seg.sprites[i];
-        // Фасады 1-го 3D-слоя ограничиваются непрерывной границей CITY_MAX_LATERAL_X, а 2-й слой декоративный
         if (sp.type === 'city_building_3d' || sp.type === 'city_building_bg') continue;
         let collidedOffset = null;
         let collidedWidth = 0;
@@ -1521,14 +1517,12 @@ export function updateSimulation(dt) {
             const latStep = Math.abs(state.playerX - prevPlayerX);
 
             if (isRearBumperObstacleHit) {
-              // Наезд задним бампером на столб/пальму/щит/опору: упор строго вперёд по Z без сдвига playerX
               const pushForwardZ = Math.min(spriteHalfZ * 2.2, Math.max(0, (spriteHalfZ + 2) + dzCurr));
               shiftPlayerZ(pushForwardZ, trackLength);
               playerWorldZ = getPlayerWorldZ();
               if (state.speed < 0) state.speed = 0;
               state.playerVX *= 0.5;
             } else {
-              // Боковое касание опоры при рулении задним ходом: минимальное удержание на кромке без скачка
               const minSep = halfSpanX + 0.003;
               state.playerX = MathUtil.clamp(collidedOffset + pushSign * minSep, -maxLateralX, maxLateralX);
               state.playerVX = 0;
@@ -1545,20 +1539,22 @@ export function updateSimulation(dt) {
               state.impactShake = Math.max(state.impactShake, 0.38 * revBounce * shakeScale);
               audio.playCrash(MathUtil.clamp(0.45 * revBounce + 0.12, 0.18, 0.48));
 
-              const sparkCount = Math.max(3, Math.round(7 * revBounce));
-              const sparkX = isRearBumperObstacleHit
-                ? anchors.rearCenterX - MathUtil.clamp(dxSprite, -0.35, 0.35) * anchors.carW
-                : anchors.rearCenterX + (-pushSign) * anchors.carW * 0.42;
-              spawnParticles(
-                sparkX,
-                anchors.rearCenterY,
-                sparkCount,
-                '#ffbe0b',
-                140,
-                90,
-                RANGE_CRASH_SPARK_SIZE,
-                RANGE_CRASH_SPARK_LIFE
-              );
+              if (particlesEnabled) {
+                const sparkCount = Math.max(3, Math.round(7 * revBounce));
+                const sparkX = isRearBumperObstacleHit
+                  ? anchors.rearCenterX - MathUtil.clamp(dxSprite, -0.35, 0.35) * anchors.carW
+                  : anchors.rearCenterX + (-pushSign) * anchors.carW * 0.42;
+                spawnParticles(
+                  sparkX,
+                  anchors.rearCenterY,
+                  sparkCount,
+                  '#ffbe0b',
+                  140,
+                  90,
+                  RANGE_CRASH_SPARK_SIZE,
+                  RANGE_CRASH_SPARK_LIFE
+                );
+              }
 
               if (state.gameMode !== 'circuit') {
                 _hitContext.side = absSpriteDx < 0.03 ? 'center' : (pushSign > 0 ? 'left' : 'right');
@@ -1578,18 +1574,20 @@ export function updateSimulation(dt) {
           state.playerX = MathUtil.clamp(collidedOffset + pushSign * minSep, -maxLateralX, maxLateralX);
           state.playerVX = pushSign * 1.1 * obsBounce;
 
-          const sparkCount = Math.round(14 * MathUtil.clamp(obsBounce, 0, 1));
-          if (sparkCount > 0) {
-            spawnParticles(
-              anchors.centerX,
-              anchors.centerY,
-              sparkCount,
-              '#ffbe0b',
-              220,
-              140,
-              RANGE_CRASH_SPARK_SIZE,
-              RANGE_CRASH_SPARK_LIFE
-            );
+          if (particlesEnabled) {
+            const sparkCount = Math.round(14 * MathUtil.clamp(obsBounce, 0, 1));
+            if (sparkCount > 0) {
+              spawnParticles(
+                anchors.centerX,
+                anchors.centerY,
+                sparkCount,
+                '#ffbe0b',
+                220,
+                140,
+                RANGE_CRASH_SPARK_SIZE,
+                RANGE_CRASH_SPARK_LIFE
+              );
+            }
           }
 
           if (state.gameMode === 'circuit') {

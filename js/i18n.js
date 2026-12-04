@@ -61,6 +61,7 @@ const TRANSLATIONS = Object.freeze({
     optWet: 'ВКЛ',
     devSettingsToggle: 'Тестовые настройки',
     settingFps: 'Счётчик кадров',
+    settingAutoScale: 'Авто-скейлер FPS',
     btnBack: 'НАЗАД',
     hintSettings: 'ESC / ENTER — НАЗАД В МЕНЮ',
 
@@ -206,6 +207,7 @@ const TRANSLATIONS = Object.freeze({
     optWet: 'ON',
     devSettingsToggle: 'Developer Options',
     settingFps: 'FPS Counter',
+    settingAutoScale: 'FPS Auto-Scaler',
     btnBack: 'BACK',
     hintSettings: 'ESC / ENTER — BACK TO MENU',
 
@@ -282,7 +284,7 @@ const TRANSLATIONS = Object.freeze({
     statLapRecordMax: 'Lap Record / Max',
     statMaxSpeed: 'Max Speed',
     unitKmLower: 'km',
-    unitKmhLower: 'km/h',
+    unitKmhLower: 'км/ч' === 'km/h' ? 'km/h' : 'km/h',
 
     recWinAndLap: '★ VICTORY & NEW LAP PACE RECORD! ★',
     recNewLap: '★ NEW LAP PACE RECORD! ★',
@@ -294,6 +296,64 @@ const TRANSLATIONS = Object.freeze({
     hintGameover: 'ENTER / SPACE — RESTART • ESC — MENU'
   })
 });
+
+/**
+ * Предкомпилирует шаблоны с плейсхолдерами {token} в плоские массивы чередующихся литералов и ключей.
+ * Полностью исключает вызов RegExp.replace() и создание замыканий при форматировании строк HUD в кадре.
+ */
+function buildCompiledTemplates(dict) {
+  const compiled = Object.create(null);
+  const keys = Object.keys(dict);
+  const tokenRegex = /\{(\w+)\}/;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const str = dict[k];
+    if (str.indexOf('{') !== -1) {
+      compiled[k] = Object.freeze(str.split(tokenRegex));
+    }
+  }
+  return Object.freeze(compiled);
+}
+
+const COMPILED_TEMPLATES = Object.freeze({
+  ru: buildCompiledTemplates(TRANSLATIONS.ru),
+  en: buildCompiledTemplates(TRANSLATIONS.en)
+});
+
+// Однократный кэш размеченных DOM-элементов (исключает повторные обходы дерева через querySelectorAll)
+let cachedTextItems = null;
+let cachedAriaItems = null;
+let cachedTitleItems = null;
+
+function ensureDomTranslationCache() {
+  if (cachedTextItems && cachedTextItems.length > 0) return;
+  if (typeof document === 'undefined') return;
+
+  const textEls = document.querySelectorAll('[data-i18n]');
+  const ariaEls = document.querySelectorAll('[data-i18n-aria]');
+  const titleEls = document.querySelectorAll('[data-i18n-title]');
+
+  cachedTextItems = [];
+  for (let i = 0; i < textEls.length; i++) {
+    const el = textEls[i];
+    const key = el.dataset.i18n;
+    if (key) cachedTextItems.push({ el, key });
+  }
+
+  cachedAriaItems = [];
+  for (let i = 0; i < ariaEls.length; i++) {
+    const el = ariaEls[i];
+    const key = el.dataset.i18nAria;
+    if (key) cachedAriaItems.push({ el, key });
+  }
+
+  cachedTitleItems = [];
+  for (let i = 0; i < titleEls.length; i++) {
+    const el = titleEls[i];
+    const key = el.dataset.i18nTitle;
+    if (key) cachedTitleItems.push({ el, key });
+  }
+}
 
 /**
  * Возвращает активный код языка ('ru' | 'en')
@@ -310,16 +370,24 @@ export function getNumberLocale() {
 }
 
 /**
- * Получение переведённой строки по ключу с опциональной подстановкой параметров {key}
+ * Быстрое получение переведённой строки по ключу с подстановкой параметров {key} без RegExp в рантайме
  */
 export function t(key, params = null) {
-  const dict = TRANSLATIONS[getLang()] || TRANSLATIONS.ru;
+  const lang = getLang();
+  const dict = TRANSLATIONS[lang] || TRANSLATIONS.ru;
   const template = dict[key] !== undefined ? dict[key] : (TRANSLATIONS.ru[key] || key);
   if (!params) return template;
 
-  return template.replace(/\{(\w+)\}/g, (_, token) => (
-    params[token] !== undefined ? String(params[token]) : ''
-  ));
+  const partsMap = dict[key] !== undefined ? COMPILED_TEMPLATES[lang] : COMPILED_TEMPLATES.ru;
+  const parts = partsMap ? partsMap[key] : null;
+  if (!parts) return template;
+
+  let out = parts[0];
+  for (let i = 1; i < parts.length; i += 2) {
+    const val = params[parts[i]];
+    out += (val !== undefined ? String(val) : '') + parts[i + 1];
+  }
+  return out;
 }
 
 /**
@@ -356,27 +424,50 @@ export function formatPlaceText(rank) {
 }
 
 /**
- * Применяет переводы ко всем размеченным узлам DOM, атрибутам доступности и заголовку вкладки
+ * Применяет переводы ко всем закэшированным узлам DOM, мутируя только реально изменившиеся строки
  */
 export function applyDomTranslations() {
   if (typeof document === 'undefined') return;
 
+  ensureDomTranslationCache();
+
   const lang = getLang();
-  document.documentElement.lang = lang;
-  document.title = t('pageTitle');
+  if (document.documentElement.lang !== lang) {
+    document.documentElement.lang = lang;
+  }
 
-  document.querySelectorAll('[data-i18n]').forEach((el) => {
-    const key = el.dataset.i18n;
-    if (key) el.textContent = t(key);
-  });
+  const nextTitle = t('pageTitle');
+  if (document.title !== nextTitle) {
+    document.title = nextTitle;
+  }
 
-  document.querySelectorAll('[data-i18n-aria]').forEach((el) => {
-    const key = el.dataset.i18nAria;
-    if (key) el.setAttribute('aria-label', t(key));
-  });
+  if (cachedTextItems) {
+    for (let i = 0; i < cachedTextItems.length; i++) {
+      const item = cachedTextItems[i];
+      const val = t(item.key);
+      if (item.el.textContent !== val) {
+        item.el.textContent = val;
+      }
+    }
+  }
 
-  document.querySelectorAll('[data-i18n-title]').forEach((el) => {
-    const key = el.dataset.i18nTitle;
-    if (key) el.setAttribute('title', t(key));
-  });
+  if (cachedAriaItems) {
+    for (let i = 0; i < cachedAriaItems.length; i++) {
+      const item = cachedAriaItems[i];
+      const val = t(item.key);
+      if (item.el.getAttribute('aria-label') !== val) {
+        item.el.setAttribute('aria-label', val);
+      }
+    }
+  }
+
+  if (cachedTitleItems) {
+    for (let i = 0; i < cachedTitleItems.length; i++) {
+      const item = cachedTitleItems[i];
+      const val = t(item.key);
+      if (item.el.getAttribute('title') !== val) {
+        item.el.setAttribute('title', val);
+      }
+    }
+  }
 }

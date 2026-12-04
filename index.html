@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d0221" />
   <title>SUNSET OVERDRIVE '90 — 3D Аркадная Гонка</title>
   <!-- Встроенная SVG-иконка предотвращает лишний сетевой запрос 404 /favicon.ico -->
   <link
@@ -112,6 +113,7 @@
 
     <div id="game-wrapper">
       <canvas id="gameCanvas" width="960" height="540"></canvas>
+      <canvas id="hudCanvas" width="960" height="540"></canvas>
       <div class="crt-overlay"></div>
 
       <!-- Кнопка звука в углу (для ПК) -->
@@ -192,7 +194,7 @@
           <div><span class="key-cap">M</span> <span data-i18n="ctrlSound">Звук</span></div>
         </div>
 
-        <div id="game-version" class="game-version" aria-label="Версия игры" data-i18n-aria="versionAria">v1.3.4</div>
+        <div id="game-version" class="game-version" aria-label="Версия игры" data-i18n-aria="versionAria">v1.3.5</div>
       </div>
 
       <!-- Экран настроек -->
@@ -264,6 +266,13 @@
                 <div class="setup-options" id="settings-fps-group">
                   <button type="button" class="mode-pill active" data-fps="off" aria-pressed="true" data-i18n="optOff">OFF</button>
                   <button type="button" class="mode-pill" data-fps="on" aria-pressed="false" data-i18n="optOn">ON</button>
+                </div>
+              </div>
+              <div class="setup-row dev-setup-row">
+                <span class="setup-label" data-i18n="settingAutoScale">Авто-скейлер FPS</span>
+                <div class="setup-options" id="settings-autoscale-group">
+                  <button type="button" class="mode-pill" data-autoscale="off" aria-pressed="false" data-i18n="optOff">OFF</button>
+                  <button type="button" class="mode-pill active" data-autoscale="on" aria-pressed="true" data-i18n="optOn">ON</button>
                 </div>
               </div>
             </div>
