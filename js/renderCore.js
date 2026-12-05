@@ -10,14 +10,13 @@ import {
 import { MathUtil } from './utils.js';
 import { state, findSegment } from './state.js';
 
-// Безопасные ближние плоскости отсечения по Z (устраняют взрыв масштаба и 1-кадровые полосы-артефакты)
+// Ближние плоскости отсечения по оси Z в пространстве камеры
 export const MIN_SAMPLE_CAM_Z = 24;
 export const MIN_GUARDRAIL_CAM_Z = 80;
 export const MIN_SPRITE_CAM_Z = 120;
 export const MIN_CAR_CAM_Z = 160;
 export const MIN_BUILDING_CAM_Z = 60;
 
-// Идентификаторы предзапечённых текстур шлейфов на мокром асфальте и анаморфных лучей
 export const WET_STREAK_TYPE = Object.freeze({
   RED: 0,
   CYAN: 1,
@@ -32,119 +31,70 @@ export const ANAMORPHIC_TYPE = Object.freeze({
   AMBER: 2
 });
 
-// Неизменяемые пресеты радиальных градиентов световых ореолов (ключи WeakMap-кэша offscreen-спрайтов)
+const halo = (...stops) => Object.freeze(stops.map((s) => Object.freeze(s)));
+
+// Пресеты радиальных градиентов световых ореолов (ключи WeakMap-кэша offscreen-спрайтов)
 export const HALO_STOPS = Object.freeze({
-  beaconStart: Object.freeze([
-    Object.freeze([0.0, 'rgba(255, 248, 200, 0.82)']),
-    Object.freeze([0.35, 'rgba(255, 190, 11, 0.45)']),
-    Object.freeze([1.0, 'rgba(255, 190, 11, 0.0)'])
-  ]),
-  beaconCheckpoint: Object.freeze([
-    Object.freeze([0.0, 'rgba(255, 220, 240, 0.82)']),
-    Object.freeze([0.35, 'rgba(255, 42, 133, 0.48)']),
-    Object.freeze([1.0, 'rgba(255, 42, 133, 0.0)'])
-  ]),
-  streetLamp: Object.freeze([
-    Object.freeze([0.0, 'rgba(215, 252, 255, 0.72)']),
-    Object.freeze([0.35, 'rgba(0, 240, 255, 0.34)']),
-    Object.freeze([1.0, 'rgba(0, 240, 255, 0.0)'])
-  ]),
-  headlightPool: Object.freeze([
-    Object.freeze([0.0, 'rgba(215, 250, 255, 0.20)']),
-    Object.freeze([0.55, 'rgba(165, 238, 255, 0.08)']),
-    Object.freeze([1.0, 'rgba(140, 225, 255, 0.0)'])
-  ]),
-  backfire: Object.freeze([
-    Object.freeze([0.0, 'rgba(255, 252, 225, 0.96)']),
-    Object.freeze([0.28, 'rgba(255, 165, 20, 0.78)']),
-    Object.freeze([0.62, 'rgba(255, 72, 0, 0.34)']),
-    Object.freeze([1.0, 'rgba(255, 45, 0, 0.0)'])
-  ]),
-  flameSlipstream: Object.freeze([
-    Object.freeze([0.0, 'rgba(235, 255, 230, 0.95)']),
-    Object.freeze([0.30, 'rgba(57, 255, 20, 0.72)']),
-    Object.freeze([0.65, 'rgba(20, 210, 45, 0.28)']),
-    Object.freeze([1.0, 'rgba(0, 180, 40, 0.0)'])
-  ]),
-  flameNormal: Object.freeze([
-    Object.freeze([0.0, 'rgba(235, 253, 255, 0.95)']),
-    Object.freeze([0.30, 'rgba(0, 240, 255, 0.72)']),
-    Object.freeze([0.65, 'rgba(0, 150, 255, 0.26)']),
-    Object.freeze([1.0, 'rgba(0, 110, 255, 0.0)'])
-  ]),
-  oncomingHighBeam: Object.freeze([
-    Object.freeze([0.0, 'rgba(255, 255, 255, 0.95)']),
-    Object.freeze([0.32, 'rgba(200, 250, 255, 0.62)']),
-    Object.freeze([0.68, 'rgba(120, 235, 255, 0.22)']),
-    Object.freeze([1.0, 'rgba(120, 235, 255, 0.0)'])
-  ]),
-  oncomingLowBeam: Object.freeze([
-    Object.freeze([0.0, 'rgba(240, 252, 255, 0.72)']),
-    Object.freeze([0.38, 'rgba(180, 242, 255, 0.34)']),
-    Object.freeze([1.0, 'rgba(140, 225, 255, 0.0)'])
-  ]),
-  brakeLight: Object.freeze([
-    Object.freeze([0.0, 'rgba(255, 195, 210, 0.82)']),
-    Object.freeze([0.34, 'rgba(255, 42, 95, 0.50)']),
-    Object.freeze([1.0, 'rgba(255, 20, 75, 0.0)'])
-  ]),
-  reverseLight: Object.freeze([
-    Object.freeze([0.0, 'rgba(255, 255, 255, 0.90)']),
-    Object.freeze([0.35, 'rgba(200, 245, 255, 0.48)']),
-    Object.freeze([1.0, 'rgba(180, 240, 255, 0.0)'])
-  ]),
-  turnSignal: Object.freeze([
-    Object.freeze([0.0, 'rgba(255, 250, 215, 0.95)']),
-    Object.freeze([0.26, 'rgba(255, 195, 20, 0.62)']),
-    Object.freeze([0.58, 'rgba(255, 115, 0, 0.24)']),
-    Object.freeze([1.0, 'rgba(255, 90, 0, 0.0)'])
-  ])
+  beaconStart:      halo([0.0, 'rgba(255, 248, 200, 0.82)'], [0.35, 'rgba(255, 190, 11, 0.45)'], [1.0, 'rgba(255, 190, 11, 0.0)']),
+  beaconCheckpoint: halo([0.0, 'rgba(255, 220, 240, 0.82)'], [0.35, 'rgba(255, 42, 133, 0.48)'], [1.0, 'rgba(255, 42, 133, 0.0)']),
+  streetLamp:       halo([0.0, 'rgba(215, 252, 255, 0.72)'], [0.35, 'rgba(0, 240, 255, 0.34)'],  [1.0, 'rgba(0, 240, 255, 0.0)']),
+  backfire:         halo([0.0, 'rgba(255, 252, 225, 0.96)'], [0.28, 'rgba(255, 165, 20, 0.78)'], [0.62, 'rgba(255, 72, 0, 0.34)'],   [1.0, 'rgba(255, 45, 0, 0.0)']),
+  flameSlipstream:  halo([0.0, 'rgba(235, 255, 230, 0.95)'], [0.30, 'rgba(57, 255, 20, 0.72)'],  [0.65, 'rgba(20, 210, 45, 0.28)'],  [1.0, 'rgba(0, 180, 40, 0.0)']),
+  flameNormal:      halo([0.0, 'rgba(235, 253, 255, 0.95)'], [0.30, 'rgba(0, 240, 255, 0.72)'],  [0.65, 'rgba(0, 150, 255, 0.26)'],  [1.0, 'rgba(0, 110, 255, 0.0)']),
+  oncomingHighBeam: halo([0.0, 'rgba(255, 255, 255, 0.95)'], [0.32, 'rgba(200, 250, 255, 0.62)'],[0.68, 'rgba(120, 235, 255, 0.22)'],[1.0, 'rgba(120, 235, 255, 0.0)']),
+  oncomingLowBeam:  halo([0.0, 'rgba(240, 252, 255, 0.72)'], [0.38, 'rgba(180, 242, 255, 0.34)'],[1.0, 'rgba(140, 225, 255, 0.0)']),
+  brakeLight:       halo([0.0, 'rgba(255, 195, 210, 0.82)'], [0.34, 'rgba(255, 42, 95, 0.50)'],  [1.0, 'rgba(255, 20, 75, 0.0)']),
+  reverseLight:     halo([0.0, 'rgba(255, 255, 255, 0.90)'], [0.35, 'rgba(200, 245, 255, 0.48)'],[1.0, 'rgba(180, 240, 255, 0.0)']),
+  turnSignal:       halo([0.0, 'rgba(255, 250, 215, 0.95)'], [0.26, 'rgba(255, 195, 20, 0.62)'], [0.58, 'rgba(255, 115, 0, 0.24)'],  [1.0, 'rgba(255, 90, 0, 0.0)'])
 });
 
-// Предрасчитанный кэш оттенков дымки горизонта (0 строковых аллокаций в горячем цикле сегментов)
+// Предрасчитанный кэш оттенков дымки горизонта
 export const FOG_COLOR_CACHE = Object.freeze(
   Array.from({ length: 101 }, (_, i) => `rgba(26, 9, 52, ${(i / 100).toFixed(2)})`)
 );
 
-// Размеры предзапечённых offscreen-спрайтов освещения
 const HALO_SPRITE_SIZE = 64;
 const WET_STREAK_TEX_W = 32;
 const WET_STREAK_TEX_H = 64;
 const ANAMORPHIC_TEX_W = 128;
 const ANAMORPHIC_TEX_H = 12;
 
-// Углы периферийных штрихов скорости (верхне-боковые и боковые сектора, оставляют центр дороги чистым)
-const SPEED_LINE_ANGLES = Object.freeze([
-  -2.92, -2.56, -2.18, -0.96, -0.58, -0.22, 0.16, 2.98
-]);
+// Предрасчитанные направляющие векторы и цветовые LUT-таблицы периферийных штрихов скорости (0 аллокаций и 0 sin/cos в кадре)
+const SPEED_LINE_ANGLES = [-2.92, -2.56, -2.18, -0.96, -0.58, -0.22, 0.16, 2.98];
+const SPEED_LINE_VECTORS = Object.freeze(
+  SPEED_LINE_ANGLES.map((a) => Object.freeze({ cos: Math.cos(a), sin: Math.sin(a) }))
+);
+const SPEED_LINE_STEPS = 16;
+const SPEED_LINE_CYAN_LUT = Object.freeze(
+  Array.from({ length: SPEED_LINE_STEPS + 1 }, (_, i) =>
+    `rgba(0, 240, 255, ${(0.28 * (i / SPEED_LINE_STEPS)).toFixed(3)})`
+  )
+);
+const SPEED_LINE_GREEN_LUT = Object.freeze(
+  Array.from({ length: SPEED_LINE_STEPS + 1 }, (_, i) =>
+    `rgba(57, 255, 20, ${(0.34 * (i / SPEED_LINE_STEPS)).toFixed(3)})`
+  )
+);
 
 let wetStreakSprites = null;
 let anamorphicSprites = null;
-
 const haloWeakCache = new WeakMap();
-const haloStringCache = new Map();
 
-// Типизированные плоские пакетные буферы спецэффектов (0 аллокаций и 1 смена compositeOp за кадр)
+// Пакетный плоский буфер вертикальных шлейфов мокрого асфальта
 const MAX_WET_STREAKS = 128;
 const WET_STREAK_STRIDE = 7;
 const _wetStreakBuf = new Float32Array(MAX_WET_STREAKS * WET_STREAK_STRIDE);
 let _wetStreakCount = 0;
 
-const MAX_ANAMORPHIC_FLARES = 64;
-const ANAMORPHIC_STRIDE = 6;
-const _anamorphicBuf = new Float32Array(MAX_ANAMORPHIC_FLARES * ANAMORPHIC_STRIDE);
-let _anamorphicCount = 0;
-
 /**
- * Сброс пакетных очередей спецэффектов в начале каждого кадра (вызывается из renderer.js)
+ * Сбрасывает пакетную очередь отражений в начале кадра.
  */
 export function resetSynthwaveFxBatches() {
   _wetStreakCount = 0;
-  _anamorphicCount = 0;
 }
 
 /**
- * Создаёт один предзапечённый вертикальный спрайт отражения огня на мокром асфальте (32 × 64 px)
+ * Запекает текстуру одного вертикального светового шлейфа на мокром асфальте (32 × 64 px).
  */
 function buildWetStreakTexture(coreRgb, glowRgb) {
   const c = document.createElement('canvas');
@@ -163,7 +113,6 @@ function buildWetStreakTexture(coreRgb, glowRgb) {
   g.fillStyle = vGrad;
   g.fillRect(0, 0, WET_STREAK_TEX_W, WET_STREAK_TEX_H);
 
-  // Мягкое горизонтальное скругление краёв мазка (destination-in) для естественного рассеивания на воде
   g.globalCompositeOperation = 'destination-in';
   const hGrad = g.createLinearGradient(0, 0, WET_STREAK_TEX_W, 0);
   hGrad.addColorStop(0.00, 'rgba(0,0,0,0)');
@@ -174,14 +123,12 @@ function buildWetStreakTexture(coreRgb, glowRgb) {
   g.fillStyle = hGrad;
   g.fillRect(0, 0, WET_STREAK_TEX_W, WET_STREAK_TEX_H);
 
-  // Деликатная зернистость мокрого асфальта (горизонтальные микро-перепады)
   g.globalCompositeOperation = 'destination-out';
   g.fillStyle = 'rgba(0,0,0,0.14)';
   for (let y = 5; y < WET_STREAK_TEX_H; y += 6) {
     g.fillRect(0, y, WET_STREAK_TEX_W, 1.4);
   }
 
-  // Мягкое эллиптическое световое ядро без резкой прямоугольной кромки
   g.globalCompositeOperation = 'source-over';
   const coreGrad = g.createRadialGradient(cx, 10, 1, cx, 11, 8.5);
   coreGrad.addColorStop(0.0, 'rgba(255, 255, 255, 0.34)');
@@ -194,7 +141,7 @@ function buildWetStreakTexture(coreRgb, glowRgb) {
 }
 
 /**
- * Создаёт один предзапечённый спрайт горизонтальной анаморфной иглы света 80-х (128 × 12 px)
+ * Запекает текстуру горизонтальной анаморфной иглы оптики (128 × 12 px).
  */
 function buildAnamorphicTexture(midRgb, tailRgb) {
   const c = document.createElement('canvas');
@@ -220,22 +167,18 @@ function buildAnamorphicTexture(midRgb, tailRgb) {
   g.quadraticCurveTo(ANAMORPHIC_TEX_W * 0.5, ANAMORPHIC_TEX_H - 1.0, 0, cy);
   g.closePath();
   g.fill();
-
   return c;
 }
 
-/**
- * Гарантирует однократное запекание текстур мокрых шлейфов и анаморфных лучей
- */
 function ensureSynthwaveFxCaches() {
   if (!wetStreakSprites) {
     try {
       wetStreakSprites = [
-        buildWetStreakTexture('255, 110, 140', '255, 34, 92'),   // RED
-        buildWetStreakTexture('210, 252, 255', '0, 224, 255'),   // CYAN
-        buildWetStreakTexture('255, 160, 220', '255, 42, 133'),  // PINK
-        buildWetStreakTexture('255, 240, 175', '255, 182, 18'),  // AMBER
-        buildWetStreakTexture('255, 255, 255', '196, 238, 255')  // WHITE
+        buildWetStreakTexture('255, 110, 140', '255, 34, 92'),
+        buildWetStreakTexture('210, 252, 255', '0, 224, 255'),
+        buildWetStreakTexture('255, 160, 220', '255, 42, 133'),
+        buildWetStreakTexture('255, 240, 175', '255, 182, 18'),
+        buildWetStreakTexture('255, 255, 255', '196, 238, 255')
       ];
     } catch (e) {
       wetStreakSprites = null;
@@ -244,9 +187,9 @@ function ensureSynthwaveFxCaches() {
   if (!anamorphicSprites) {
     try {
       anamorphicSprites = [
-        buildAnamorphicTexture('120, 245, 255', '0, 180, 255'),  // CYAN
-        buildAnamorphicTexture('255, 130, 200', '255, 30, 125'), // PINK
-        buildAnamorphicTexture('255, 228, 130', '255, 138, 0')   // AMBER
+        buildAnamorphicTexture('120, 245, 255', '0, 180, 255'),
+        buildAnamorphicTexture('255, 130, 200', '255, 30, 125'),
+        buildAnamorphicTexture('255, 228, 130', '255, 138, 0')
       ];
     } catch (e) {
       anamorphicSprites = null;
@@ -255,7 +198,7 @@ function ensureSynthwaveFxCaches() {
 }
 
 /**
- * Добавляет вертикальный световой шлейф мокрого асфальта в плоский пакетный буфер
+ * Помещает отражение источника света на мокром асфальте в плоский пакетный буфер.
  */
 export function queueWetStreak(type, x, y, w, h, alpha, clipY = LOGICAL_HEIGHT + 24) {
   if (_wetStreakCount >= MAX_WET_STREAKS || alpha <= 0.01 || w <= 0.5 || h <= 0.5) return;
@@ -271,7 +214,7 @@ export function queueWetStreak(type, x, y, w, h, alpha, clipY = LOGICAL_HEIGHT +
 }
 
 /**
- * Отрисовка всех накопленных шлейфов на мокром асфальте за один пакетный проход
+ * Отрисовывает все накопленные шлейфы мокрого асфальта за один пакетный проход.
  */
 export function flushWetStreaks(ctx) {
   if (_wetStreakCount === 0) return;
@@ -284,10 +227,7 @@ export function flushWetStreaks(ctx) {
   const isSoftLight = state.settings.lightStyle === 'soft';
   const prevComp = ctx.globalCompositeOperation;
   const prevAlpha = ctx.globalAlpha;
-
-  if (isSoftLight) {
-    ctx.globalCompositeOperation = 'screen';
-  }
+  if (isSoftLight) ctx.globalCompositeOperation = 'screen';
 
   for (let i = 0; i < _wetStreakCount; i++) {
     const idx = i * WET_STREAK_STRIDE;
@@ -299,9 +239,7 @@ export function flushWetStreaks(ctx) {
     const w = _wetStreakBuf[idx + 3];
     const h = _wetStreakBuf[idx + 4];
     const alpha = _wetStreakBuf[idx + 5];
-    const clipY = _wetStreakBuf[idx + 6];
-
-    const maxH = clipY - y;
+    const maxH = _wetStreakBuf[idx + 6] - y;
     if (maxH <= 1) continue;
 
     const drawH = maxH < h ? maxH : h;
@@ -315,15 +253,12 @@ export function flushWetStreaks(ctx) {
   }
 
   ctx.globalAlpha = prevAlpha;
-  if (isSoftLight) {
-    ctx.globalCompositeOperation = prevComp;
-  }
+  if (isSoftLight) ctx.globalCompositeOperation = prevComp;
   _wetStreakCount = 0;
 }
 
 /**
- * Немедленная отрисовка горизонтальной анаморфной иглы света строго на 3D-глубине источника
- * (ближние автомобили, арки и 3D-дома честно перекрывают лучи от более дальних огней).
+ * Рисует горизонтальную анаморфную иглу света непосредственно на 3D-глубине источника.
  */
 export function drawAnamorphicFlareImmediate(ctx, type, cx, cy, w, h, alpha) {
   if (alpha <= 0.01 || w <= 2 || h <= 0.5) return;
@@ -341,79 +276,21 @@ export function drawAnamorphicFlareImmediate(ctx, type, cx, cy, w, h, alpha) {
   if (prevComp !== 'screen') ctx.globalCompositeOperation = prevComp;
 }
 
-/**
- * Добавляет горизонтальный анаморфный блик оптики 80-х в плоский пакетный буфер
- */
-export function queueAnamorphicFlare(type, cx, cy, w, h, alpha) {
-  if (_anamorphicCount >= MAX_ANAMORPHIC_FLARES || alpha <= 0.01 || w <= 2 || h <= 0.5) return;
-  const idx = _anamorphicCount * ANAMORPHIC_STRIDE;
-  _anamorphicBuf[idx] = type;
-  _anamorphicBuf[idx + 1] = cx;
-  _anamorphicBuf[idx + 2] = cy;
-  _anamorphicBuf[idx + 3] = w;
-  _anamorphicBuf[idx + 4] = h;
-  _anamorphicBuf[idx + 5] = alpha;
-  _anamorphicCount++;
-}
+// Совместимость экспорта на время пошагового обновления renderer.js
+export function flushAnamorphicFlares() {}
 
 /**
- * Отрисовка всех накопленных анаморфных лучей за единственный пакетный проход
- */
-export function flushAnamorphicFlares(ctx) {
-  if (_anamorphicCount === 0) return;
-  ensureSynthwaveFxCaches();
-  if (!anamorphicSprites) {
-    _anamorphicCount = 0;
-    return;
-  }
-
-  const prevComp = ctx.globalCompositeOperation;
-  const prevAlpha = ctx.globalAlpha;
-  ctx.globalCompositeOperation = 'screen';
-
-  for (let i = 0; i < _anamorphicCount; i++) {
-    const idx = i * ANAMORPHIC_STRIDE;
-    const tex = anamorphicSprites[_anamorphicBuf[idx] | 0];
-    if (!tex) continue;
-
-    const cx = _anamorphicBuf[idx + 1];
-    const cy = _anamorphicBuf[idx + 2];
-    const w = _anamorphicBuf[idx + 3];
-    const h = _anamorphicBuf[idx + 4];
-    const alpha = _anamorphicBuf[idx + 5];
-
-    ctx.globalAlpha = prevAlpha * alpha;
-    ctx.drawImage(tex, cx - w * 0.5, cy - h * 0.5, w, h);
-  }
-
-  ctx.globalAlpha = prevAlpha;
-  ctx.globalCompositeOperation = prevComp;
-  _anamorphicCount = 0;
-}
-
-/**
- * Возвращает кэшированный offscreen-спрайт мягкого светового ореола (запекается 1 раз на пресет).
- * Заменяет десятки тяжёлых createRadialGradient() на быстрый аппаратный drawImage().
+ * Возвращает запечённый offscreen-спрайт мягкого светового ореола за O(1) по ссылке WeakMap.
  */
 export function getLightHaloSprite(softStops) {
   if (!softStops || !softStops.length) return null;
 
-  const fromWeak = haloWeakCache.get(softStops);
-  if (fromWeak) return fromWeak;
-
-  let key = '';
-  for (let i = 0; i < softStops.length; i++) {
-    key += `${softStops[i][0]}:${softStops[i][1]}|`;
-  }
-  const fromMap = haloStringCache.get(key);
-  if (fromMap) {
-    haloWeakCache.set(softStops, fromMap);
-    return fromMap;
-  }
+  let off = haloWeakCache.get(softStops);
+  if (off) return off;
 
   const size = HALO_SPRITE_SIZE;
   const half = size * 0.5;
-  const off = document.createElement('canvas');
+  off = document.createElement('canvas');
   off.width = size;
   off.height = size;
   const octx = off.getContext('2d');
@@ -428,16 +305,12 @@ export function getLightHaloSprite(softStops) {
     octx.fill();
   }
 
-  if (haloStringCache.size >= 32) {
-    haloStringCache.delete(haloStringCache.keys().next().value);
-  }
-  haloStringCache.set(key, off);
   haloWeakCache.set(softStops, off);
   return off;
 }
 
 /**
- * Отрисовка ореола источника света без накладных расходов ctx.save()/restore() и без создания градиентов
+ * Рисует жёсткий или мягкий ореол источника света без вызовов ctx.save()/restore().
  */
 export function drawLightHalo(ctx, x, y, hardRadius, hardColor, softRadius, softStops, alphaScale = 1) {
   const clampedAlpha = MathUtil.clamp(alphaScale, 0, 1);
@@ -467,7 +340,7 @@ export function drawLightHalo(ctx, x, y, hardRadius, hardColor, softRadius, soft
 }
 
 /**
- * Перспективная проекция мировой точки в экранные координаты
+ * Перспективная проекция мировой вершины в экранные координаты.
  */
 export function project(p, cameraX, cameraY, cameraZ, cameraDepth, width, height, roadWidth, pitchOffset = 0) {
   p.camera.x = (p.world.x || 0) - cameraX;
@@ -480,16 +353,13 @@ export function project(p, cameraX, cameraY, cameraZ, cameraDepth, width, height
 }
 
 /**
- * Вычисляет экранное положение оси дороги в произвольной продольной координате worldZ.
- * Поддерживает передачу выходного объекта out для работы с нулевыми аллокациями в горячем цикле.
+ * Интерполирует экранное положение оси дороги в произвольной продольной координате worldZ (1 операция % вместо 3).
  */
 export function sampleRoadAtZ(worldZ, out = null) {
   const seg = findSegment(worldZ);
   if (!seg || seg.projectedFrame !== state.frameCounter) return null;
 
-  const wrappedZ = ((worldZ % state.trackLength) + state.trackLength) % state.trackLength;
-  const t = MathUtil.percentRemaining(wrappedZ, SEGMENT_LENGTH);
-
+  const t = MathUtil.percentRemaining(worldZ, SEGMENT_LENGTH);
   const camX = MathUtil.lerp(seg.p1.camera.x, seg.p2.camera.x, t);
   const camY = MathUtil.lerp(seg.p1.camera.y, seg.p2.camera.y, t);
   const camZ = MathUtil.lerp(seg.p1.camera.z, seg.p2.camera.z, t);
@@ -506,7 +376,7 @@ export function sampleRoadAtZ(worldZ, out = null) {
 }
 
 /**
- * Применяет отсечение по гребню рельефа (clipY) с запасом сверху на случай крена камеры
+ * Устанавливает прямоугольную маску отсечения по гребню ближнего холма (clipY).
  */
 export function beginHorizonClip(ctx, clipY) {
   ctx.save();
@@ -516,80 +386,65 @@ export function beginHorizonClip(ctx, clipY) {
 }
 
 /**
- * Отрисовка непрозрачного полигона полотна с 0.55 px нижним перекрытием для устранения швов
+ * Добавляет четырёхугольник в текущий открытый путь контекста (общий хелпер для батчей).
  */
-export function renderPolygon(ctx, x1, y1, x2, y2, x3, y3, x4, y4, color) {
-  const by1 = y1 + 0.55;
-  const by2 = y2 + 0.55;
-  ctx.fillStyle = color;
-  ctx.beginPath();
-  ctx.moveTo(x1, by1);
-  ctx.lineTo(x2, by2);
-  ctx.lineTo(x3, y3);
-  ctx.lineTo(x4, y4);
-  ctx.closePath();
-  ctx.fill();
-}
-
-/**
- * Точная отрисовка четырёхугольника без нахлёста (используется для полупрозрачных слоёв и 3D-граней)
- */
-export function fillQuad(ctx, x1, y1, x2, y2, x3, y3, x4, y4, color) {
-  ctx.fillStyle = color;
-  ctx.beginPath();
+export function traceQuad(ctx, x1, y1, x2, y2, x3, y3, x4, y4) {
   ctx.moveTo(x1, y1);
   ctx.lineTo(x2, y2);
   ctx.lineTo(x3, y3);
   ctx.lineTo(x4, y4);
   ctx.closePath();
-  ctx.fill();
 }
 
 /**
- * Отрисовка четырёхугольника со скруглёнными углами в перспективе (для мягкой тени автомобилей)
+ * Заливает непрозрачный полигон полотна с 0.55 px нижним перекрытием для устранения межсегментных швов.
  */
-export function fillRoundedQuad(ctx, x1, y1, x2, y2, x3, y3, x4, y4, roundFrac, color) {
-  const r = MathUtil.clamp(roundFrac, 0, 0.48);
-  const inv = 1 - r;
-
-  const ax1 = x1 * inv + x2 * r;
-  const ay1 = y1 * inv + y2 * r;
-  const bx1 = x1 * r + x2 * inv;
-  const by1 = y1 * r + y2 * inv;
-
-  const ax2 = x2 * inv + x3 * r;
-  const ay2 = y2 * inv + y3 * r;
-  const bx2 = x2 * r + x3 * inv;
-  const by2 = y2 * r + y3 * inv;
-
-  const ax3 = x3 * inv + x4 * r;
-  const ay3 = y3 * inv + y4 * r;
-  const bx3 = x3 * r + x4 * inv;
-  const by3 = y3 * r + y4 * inv;
-
-  const ax4 = x4 * inv + x1 * r;
-  const ay4 = y4 * inv + y1 * r;
-  const bx4 = x4 * r + x1 * inv;
-  const by4 = y4 * r + y1 * inv;
-
+export function renderPolygon(ctx, x1, y1, x2, y2, x3, y3, x4, y4, color) {
   ctx.fillStyle = color;
   ctx.beginPath();
-  ctx.moveTo(ax1, ay1);
-  ctx.lineTo(bx1, by1);
-  ctx.quadraticCurveTo(x2, y2, ax2, ay2);
-  ctx.lineTo(bx2, by2);
-  ctx.quadraticCurveTo(x3, y3, ax3, ay3);
-  ctx.lineTo(bx3, by3);
-  ctx.quadraticCurveTo(x4, y4, ax4, ay4);
-  ctx.lineTo(bx4, by4);
-  ctx.quadraticCurveTo(x1, y1, ax1, ay1);
+  ctx.moveTo(x1, y1 + 0.55);
+  ctx.lineTo(x2, y2 + 0.55);
+  ctx.lineTo(x3, y3);
+  ctx.lineTo(x4, y4);
   ctx.closePath();
   ctx.fill();
 }
 
 /**
- * Периферийные неоновые штрихи рассекаемого воздуха на максимальной скорости (> 275 км/ч) или в слипстриме.
- * Не заходят в центральную зону обзора дороги и рисуются за один пакетный stroke().
+ * Точная заливка четырёхугольника без нижнего нахлёста (для 3D-граней кузова и полупрозрачных слоёв).
+ */
+export function fillQuad(ctx, x1, y1, x2, y2, x3, y3, x4, y4, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  traceQuad(ctx, x1, y1, x2, y2, x3, y3, x4, y4);
+  ctx.fill();
+}
+
+/**
+ * Заливает четырёхугольник со скруглёнными квадратичными углами (для мягкой полутени под днищем).
+ */
+export function fillRoundedQuad(ctx, x1, y1, x2, y2, x3, y3, x4, y4, roundFrac, color) {
+  const r = MathUtil.clamp(roundFrac, 0, 0.48);
+  const inv = 1 - r;
+
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x1 * inv + x2 * r, y1 * inv + y2 * r);
+  ctx.lineTo(x1 * r + x2 * inv, y1 * r + y2 * inv);
+  ctx.quadraticCurveTo(x2, y2, x2 * inv + x3 * r, y2 * inv + y3 * r);
+  ctx.lineTo(x2 * r + x3 * inv, y2 * r + y3 * inv);
+  ctx.quadraticCurveTo(x3, y3, x3 * inv + x4 * r, y3 * inv + y4 * r);
+  ctx.lineTo(x3 * r + x4 * inv, y3 * r + y4 * inv);
+  ctx.quadraticCurveTo(x4, y4, x4 * inv + x1 * r, y4 * inv + y1 * r);
+  ctx.lineTo(x4 * r + x1 * inv, y4 * r + y1 * inv);
+  ctx.quadraticCurveTo(x1, y1, x1 * inv + x2 * r, y1 * inv + y2 * r);
+  ctx.closePath();
+  ctx.fill();
+}
+
+/**
+ * Рисует периферийные штрихи скорости (> 275 км/ч или слипстрим) с предрасчитанной тригонометрией и LUT-цветами
+ * без аллокаций строк и без накладных расходов ctx.save()/restore().
  */
 export function renderSpeedLines(ctx) {
   if (state.gameState !== STATE.PLAYING || state.isPaused) return;
@@ -601,12 +456,13 @@ export function renderSpeedLines(ctx) {
   const speedIntensity = state.isSlipstreaming
     ? 0.92
     : MathUtil.clamp((currentKmh - minKmh) / Math.max(1, BASE_MAX_KMH - minKmh), 0, 1);
-  if (speedIntensity <= 0.02) return;
+  const lutIdx = Math.round(speedIntensity * SPEED_LINE_STEPS);
+  if (lutIdx <= 0) return;
 
   const LOGICAL_WIDTH = state.logicalWidth;
   const quality = state.fxQualityScale || 1.0;
   const lineCount = Math.min(
-    SPEED_LINE_ANGLES.length,
+    SPEED_LINE_VECTORS.length,
     Math.max(4, Math.round(SYNTHWAVE_CONFIG.speedLinesCount * quality))
   );
 
@@ -614,28 +470,28 @@ export function renderSpeedLines(ctx) {
   const vanishY = LOGICAL_HEIGHT * 0.48 + state.cameraPitch;
   const maxR = Math.hypot(LOGICAL_WIDTH * 0.55, LOGICAL_HEIGHT * 0.55);
   const timePhase = state.animClockMs * 0.0055 * (0.8 + speedIntensity * 0.7);
+  const len = maxR * (0.08 + speedIntensity * 0.09);
 
-  ctx.save();
+  const prevLineWidth = ctx.lineWidth;
+  const prevLineCap = ctx.lineCap;
+  const prevStrokeStyle = ctx.strokeStyle;
+
   ctx.lineWidth = state.isSlipstreaming ? 1.8 : 1.4;
   ctx.lineCap = 'round';
-  ctx.strokeStyle = state.isSlipstreaming
-    ? `rgba(57, 255, 20, ${(0.34 * speedIntensity).toFixed(2)})`
-    : `rgba(0, 240, 255, ${(0.28 * speedIntensity).toFixed(2)})`;
+  ctx.strokeStyle = state.isSlipstreaming ? SPEED_LINE_GREEN_LUT[lutIdx] : SPEED_LINE_CYAN_LUT[lutIdx];
 
   ctx.beginPath();
   for (let i = 0; i < lineCount; i++) {
-    const ang = SPEED_LINE_ANGLES[i];
-    const cosA = Math.cos(ang);
-    const sinA = Math.sin(ang);
-    // Циклическое вылетание штриха только во внешней периферийной зоне (от 0.62 до 1.05 maxR)
+    const vec = SPEED_LINE_VECTORS[i];
     const phase = (timePhase + i * 0.37) % 1;
     const r0 = maxR * (0.62 + phase * 0.34);
-    const len = maxR * (0.08 + speedIntensity * 0.09);
     const r1 = r0 + len;
-
-    ctx.moveTo(vanishX + cosA * r0, vanishY + sinA * r0);
-    ctx.lineTo(vanishX + cosA * r1, vanishY + sinA * r1);
+    ctx.moveTo(vanishX + vec.cos * r0, vanishY + vec.sin * r0);
+    ctx.lineTo(vanishX + vec.cos * r1, vanishY + vec.sin * r1);
   }
   ctx.stroke();
-  ctx.restore();
+
+  ctx.lineWidth = prevLineWidth;
+  ctx.lineCap = prevLineCap;
+  ctx.strokeStyle = prevStrokeStyle;
 }

@@ -9,16 +9,18 @@ import {
 import { MathUtil, getShortestTrackDz, createSeededRandom } from './utils.js';
 import { state, findSegment } from './state.js';
 
-// Предельно допустимая кривизна кольцевой трассы (острые, но физически проходимые повороты)
-const MAX_CIRCUIT_CURVE = 7.6;
+const TAU = Math.PI * 2;
 
-// Параметры геометрии защитных отбойников в кольцевом режиме:
-// расширенный запас до/после пика кривизны и склейка коротких разрывов устраняют внезапное появление секций
+// Предельно допустимая кривизна кольцевой трассы (крутые, но физически проходимые шпильки)
+const MAX_CIRCUIT_CURVE = 7.6;
+const MAX_SMOOTH_HALF_WIN = 18;
+
+// Параметры геометрии защитных отбойников в кольцевом режиме
 const GUARDRAIL_LEAD_PAD_SEGS = 6;
 const GUARDRAIL_BRIDGE_GAP_SEGS = 4;
 const GUARDRAIL_TAPER_SCALES = Object.freeze([0.38, 0.72, 0.90]);
 
-// Переиспользуемые неизменяемые палитры сегментов (чистый асфальт, краевая разметка и спокойная асфальтовая обочина без двухцветного поребрика)
+// Неизменяемые палитры сегментов шоссе и ночного городского проспекта
 const PALETTE_DARK = Object.freeze({
   isDark: true,
   road: '#16182b',
@@ -41,7 +43,6 @@ const PALETTE_LIGHT = Object.freeze({
   lane: null
 });
 
-// Городская палитра для кольцевого Гран-при (тёмный ночной бетон/плитка тротуара вместо обочины)
 const PALETTE_CITY_DARK = Object.freeze({
   ...PALETTE_DARK,
   grass: '#17122b'
@@ -52,11 +53,59 @@ const PALETTE_CITY_LIGHT = Object.freeze({
   grass: '#1e1836'
 });
 
-// Кольцевой индекс перезаписи следов торможения за O(1) вместо Array.shift()
-let skidWriteIdx = 0;
+// Таблицы весов выбора гоночных связок по 6 архетипам трасс:
+// [hairpin, infield, esses, chicane, sweeper, doubleApex, kinkStraight]
+const CIRCUIT_STYLE_WEIGHTS = Object.freeze([
+  Object.freeze([0.20, 0.06, 0.08, 0.24, 0.14, 0.06, 0.22]), // 0: Скоростной автодром (длинные прямые и шиканы)
+  Object.freeze([0.12, 0.10, 0.28, 0.10, 0.18, 0.16, 0.06]), // 1: Техничный Гран-при (ритмичные S-связки и дуги)
+  Object.freeze([0.16, 0.22, 0.10, 0.20, 0.08, 0.14, 0.10]), // 2: Городская гавань (кварталы, шиканы и стадион)
+  Object.freeze([0.28, 0.18, 0.08, 0.12, 0.08, 0.08, 0.18]), // 3: Арена обгонов (прямые с жёсткими шпильками)
+  Object.freeze([0.10, 0.12, 0.24, 0.12, 0.24, 0.12, 0.06]), // 4: Скоростной серпантин (затяжные виражи и змейки)
+  Object.freeze([0.15, 0.14, 0.15, 0.15, 0.14, 0.14, 0.13])  // 5: Сбалансированный смешанный автодром
+]);
+
+// Переиспользуемые типизированные scratch-буферы генератора кольца (0 повторных аллокаций при рестартах)
+let _scratchRawCap = 0;
+let _rawX = null;
+let _rawY = null;
+let _rawCumLen = null;
+
+let _scratchSegCap = 0;
+let _loopX = null;
+let _loopY = null;
+let _smoothX = null;
+let _smoothY = null;
+let _loopCumLen = null;
+let _headings = null;
+let _dThetas = null;
+let _prefX = null;
+let _prefY = null;
+let _winHalf = null;
+
+function ensureTrackScratchBuffers(rawCount, numSegments) {
+  if (rawCount > _scratchRawCap) {
+    _scratchRawCap = Math.max(rawCount, 4096);
+    _rawX = new Float64Array(_scratchRawCap);
+    _rawY = new Float64Array(_scratchRawCap);
+    _rawCumLen = new Float64Array(_scratchRawCap + 1);
+  }
+  if (numSegments > _scratchSegCap) {
+    _scratchSegCap = Math.max(numSegments, 2560);
+    _loopX = new Float64Array(_scratchSegCap);
+    _loopY = new Float64Array(_scratchSegCap);
+    _smoothX = new Float64Array(_scratchSegCap);
+    _smoothY = new Float64Array(_scratchSegCap);
+    _loopCumLen = new Float64Array(_scratchSegCap + 1);
+    _headings = new Float64Array(_scratchSegCap);
+    _dThetas = new Float64Array(_scratchSegCap);
+    _prefX = new Float64Array(_scratchSegCap + MAX_SMOOTH_HALF_WIN * 2 + 2);
+    _prefY = new Float64Array(_scratchSegCap + MAX_SMOOTH_HALF_WIN * 2 + 2);
+    _winHalf = new Int32Array(_scratchSegCap);
+  }
+}
 
 /**
- * Обновляет сохранённую точку предыдущего сэмпла тормозного следа на месте без создания нового объекта в куче
+ * Обновляет предыдущую точку сэмпла тормозного следа на месте без аллокации объекта.
  */
 function updatePrevSkidSample(sampleOwner, prev, z, x) {
   if (prev) {
@@ -71,24 +120,24 @@ function updatePrevSkidSample(sampleOwner, prev, z, x) {
 }
 
 /**
- * Запись следов торможения для игрока (sampleOwner = null) или ИИ-соперника.
- * Использует кольцевой пул объектов с мономорфной формой (0 аллокаций и 0 смен hidden class в V8 после заполнения).
+ * Записывает следы шин в кольцевой буфер с учётом активного лимита state.renderProfile.maxSkidMarks.
  */
 export function recordSkidMarks(currZ, currX, alpha, fallbackBackDist = 0, sampleOwner = null) {
   const trackLength = state.trackLength;
   const totalSegs = state.segments.length;
   if (trackLength <= 0 || totalSegs === 0) return;
 
+  const maxMarks = (state.renderProfile && state.renderProfile.maxSkidMarks) || MAX_SKID_MARKS;
+  if (maxMarks <= 0) return;
+
   if (state.skidMarksList.length === 0) {
-    skidWriteIdx = 0;
+    state.skidWriteIdx = 0;
   }
 
   let prev = sampleOwner ? sampleOwner.prevSkidSample : state.prevSkidSample;
-
   if (!prev) {
     if (fallbackBackDist > 1) {
-      const startZ = (((currZ - fallbackBackDist) % trackLength) + trackLength) % trackLength;
-      prev = updatePrevSkidSample(sampleOwner, null, startZ, currX);
+      prev = updatePrevSkidSample(sampleOwner, null, MathUtil.wrap(currZ - fallbackBackDist, trackLength), currX);
     } else {
       updatePrevSkidSample(sampleOwner, null, currZ, currX);
       return;
@@ -111,28 +160,26 @@ export function recordSkidMarks(currZ, currX, alpha, fallbackBackDist = 0, sampl
     if (!seg) break;
 
     const segStart = seg.index * SEGMENT_LENGTH;
-    const offsetInSeg = (((curPos - segStart) % SEGMENT_LENGTH) + SEGMENT_LENGTH) % SEGMENT_LENGTH;
+    const offsetInSeg = MathUtil.wrap(curPos - segStart, SEGMENT_LENGTH);
     const distToSegEnd = SEGMENT_LENGTH - offsetInSeg;
     const reachesSegEnd = rem >= distToSegEnd - 1e-4;
     const step = reachesSegEnd ? distToSegEnd : rem;
 
-    // Пропускаем вырожденные микро-шаги на границах сегментов из-за погрешности float
     if (step >= 0.05) {
       const t1 = offsetInSeg / SEGMENT_LENGTH;
       const t2 = Math.min(1, (offsetInSeg + step) / SEGMENT_LENGTH);
       const frac1 = (dz - rem) / dz;
       const frac2 = Math.min(1, (dz - rem + step) / dz);
-
       const x1 = MathUtil.lerp(prev.x, currX, frac1);
       const x2 = MathUtil.lerp(prev.x, currX, frac2);
 
-      if (state.skidMarksList.length < MAX_SKID_MARKS) {
+      if (state.skidMarksList.length < maxMarks) {
         const mark = { seg, t1, x1, t2, x2, alpha, color: undefined };
         seg.skidMarks.push(mark);
         state.skidMarksList.push(mark);
       } else {
-        // Переиспользуем старейший объект следа из кольцевого буфера с O(1) удалением swap-and-pop без сдвига массива
-        const reused = state.skidMarksList[skidWriteIdx];
+        const writeIdx = state.skidWriteIdx % maxMarks;
+        const reused = state.skidMarksList[writeIdx];
         if (reused && reused.seg) {
           const segList = reused.seg.skidMarks;
           const idx = segList.indexOf(reused);
@@ -154,18 +201,15 @@ export function recordSkidMarks(currZ, currX, alpha, fallbackBackDist = 0, sampl
         } else {
           const fallbackMark = { seg, t1, x1, t2, x2, alpha, color: undefined };
           seg.skidMarks.push(fallbackMark);
-          state.skidMarksList[skidWriteIdx] = fallbackMark;
+          state.skidMarksList[writeIdx] = fallbackMark;
         }
-        skidWriteIdx = (skidWriteIdx + 1) % MAX_SKID_MARKS;
+        state.skidWriteIdx = (writeIdx + 1) % maxMarks;
       }
     }
 
-    // При достижении границы переходим точно на начало следующего сегмента без накопления float-погрешности
-    if (reachesSegEnd) {
-      curPos = ((seg.index + 1) % totalSegs) * SEGMENT_LENGTH;
-    } else {
-      curPos = (curPos + step) % trackLength;
-    }
+    curPos = reachesSegEnd
+      ? ((seg.index + 1) % totalSegs) * SEGMENT_LENGTH
+      : (curPos + step) % trackLength;
     rem -= step;
   }
 
@@ -173,14 +217,12 @@ export function recordSkidMarks(currZ, currX, alpha, fallbackBackDist = 0, sampl
 }
 
 function lastY() {
-  return state.segments.length === 0
-    ? 0
-    : state.segments[state.segments.length - 1].p2.world.y;
+  const segs = state.segments;
+  return segs.length === 0 ? 0 : segs[segs.length - 1].p2.world.y;
 }
 
 /**
- * Создаёт новый сегмент дорожного полотна с предрасчитанным продольным уклоном (slope),
- * флагом источника верхнего света (lightSource) и коэффициентами плавного скоса отбойников.
+ * Добавляет сегмент дорожного полотна с предрасчитанным уклоном (slope) и мономорфным набором полей.
  */
 function addSegment(curve, y, isCity = false) {
   const n = state.segments.length;
@@ -189,14 +231,13 @@ function addSegment(curve, y, isCity = false) {
   const palette = isCity
     ? (isDark ? PALETTE_CITY_DARK : PALETTE_CITY_LIGHT)
     : (isDark ? PALETTE_DARK : PALETTE_LIGHT);
+
   state.segments.push({
     index: n,
     p1: { world: { x: 0, y: prevY, z: n * SEGMENT_LENGTH }, camera: {}, screen: {} },
     p2: { world: { x: 0, y: y, z: (n + 1) * SEGMENT_LENGTH }, camera: {}, screen: {} },
-    curve: curve,
-    // Предрасчитанный тангенс продольного уклона для бесшовной интерполяции наклона камеры (pitch)
+    curve,
     slope: (y - prevY) / SEGMENT_LENGTH,
-    // Кэшированный тип верхнего источника света для бегущего блика по кузову: 0 — нет, 1 — фонарь, 2 — чекпоинт, 3 — старт
     lightSource: 0,
     sprites: [],
     cars: [],
@@ -216,9 +257,6 @@ function addSegment(curve, y, isCity = false) {
   });
 }
 
-/**
- * Смыкает высоту последнего сегмента петли с нулевым сегментом и актуализирует его уклон (slope)
- */
 function closeTrackElevationLoop(segments) {
   const totalSegs = segments.length;
   if (totalSegs === 0) return;
@@ -227,17 +265,10 @@ function closeTrackElevationLoop(segments) {
   lastSeg.slope = (lastSeg.p2.world.y - lastSeg.p1.world.y) / SEGMENT_LENGTH;
 }
 
-/**
- * Вычисляет суммарный вес кривизны одного участка addRoad(enter, hold, leave, 1.0) для точного замыкания курса петли
- */
 function computeRoadUnitCurveWeight(enter, hold, leave) {
   let weight = hold;
-  for (let n = 0; n < enter; n++) {
-    weight += MathUtil.easeIn(0, 1, n / enter);
-  }
-  for (let n = 0; n < leave; n++) {
-    weight += MathUtil.easeInOut(1, 0, n / leave);
-  }
+  for (let n = 0; n < enter; n++) weight += MathUtil.easeIn(0, 1, n / enter);
+  for (let n = 0; n < leave; n++) weight += MathUtil.easeInOut(1, 0, n / leave);
   return weight;
 }
 
@@ -246,45 +277,25 @@ function addRoad(enter, hold, leave, curve, yDelta) {
   const endY = startY + yDelta * SEGMENT_LENGTH;
   const total = enter + hold + leave;
   for (let n = 0; n < enter; n++) {
-    addSegment(
-      MathUtil.easeIn(0, curve, n / enter),
-      MathUtil.easeInOut(startY, endY, (n + 1) / total)
-    );
+    addSegment(MathUtil.easeIn(0, curve, n / enter), MathUtil.easeInOut(startY, endY, (n + 1) / total));
   }
   for (let n = 0; n < hold; n++) {
-    addSegment(
-      curve,
-      MathUtil.easeInOut(startY, endY, (enter + n + 1) / total)
-    );
+    addSegment(curve, MathUtil.easeInOut(startY, endY, (enter + n + 1) / total));
   }
   for (let n = 0; n < leave; n++) {
-    addSegment(
-      MathUtil.easeInOut(curve, 0, n / leave),
-      MathUtil.easeInOut(startY, endY, (enter + hold + n + 1) / total)
-    );
+    addSegment(MathUtil.easeInOut(curve, 0, n / leave), MathUtil.easeInOut(startY, endY, (enter + hold + n + 1) / total));
   }
 }
 
-/**
- * Добавляет придорожный спрайт к сегменту и помечает наличие источника освещения над трассой за O(1)
- */
 function addSprite(segIndex, type, offset, variant = 0) {
   if (segIndex < 0 || segIndex >= state.segments.length) return;
   const seg = state.segments[segIndex];
   seg.sprites.push({ type, offset, variant });
-  if (type === 'start_arch') {
-    seg.lightSource = 3;
-  } else if (type === 'checkpoint_arch') {
-    seg.lightSource = 2;
-  } else if (type === 'lamp' && seg.lightSource === 0) {
-    seg.lightSource = 1;
-  }
+  if (type === 'start_arch') seg.lightSource = 3;
+  else if (type === 'checkpoint_arch') seg.lightSource = 2;
+  else if (type === 'lamp' && seg.lightSource === 0) seg.lightSource = 1;
 }
 
-/**
- * Добавляет объёмное 3D-здание первого слоя (spanning startSegIndex..endIdx) на дальний сегмент endIdx
- * для точного порядка художника относительно фонарей, знаков и машин вдоль боковой стены.
- */
 function addCityBuilding3D(startSegIndex, sideSign, innerOffset, variant, depthSegs, widthNorm) {
   const total = state.segments.length;
   if (!total) return;
@@ -300,17 +311,12 @@ function addCityBuilding3D(startSegIndex, sideSign, innerOffset, variant, depthS
   });
 }
 
-/**
- * Склеивает короткие разрывы между соседними секциями отбойника на одной стороне дороги,
- * чтобы ограждение не дробилось на мелкие куски внутри составного виража.
- */
 function bridgeShortGuardrailGaps(segments, propName, maxGap) {
   const total = segments.length;
   for (let i = 0; i < total; i++) {
     if (!segments[i][propName]) continue;
     for (let gap = 1; gap <= maxGap; gap++) {
-      const nextIdx = (i + gap + 1) % total;
-      if (segments[nextIdx][propName]) {
+      if (segments[(i + gap + 1) % total][propName]) {
         for (let fill = 1; fill <= gap; fill++) {
           segments[(i + fill) % total][propName] = true;
         }
@@ -320,10 +326,6 @@ function bridgeShortGuardrailGaps(segments, propName, maxGap) {
   }
 }
 
-/**
- * Вычисляет плавный скос высоты (0.38 -> 0.72 -> 0.90 -> 1.0) на входных и выходных концах каждой
- * непрерывной ленты отбойника и синхронизирует поперечный отступ знаков шевронов с наличием барьера.
- */
 function computeGuardrailScalesAndSyncChevrons(segments) {
   const total = segments.length;
   const taperLen = GUARDRAIL_TAPER_SCALES.length;
@@ -357,27 +359,24 @@ function computeGuardrailScalesAndSyncChevrons(segments) {
       seg.guardrailRightScale = scaleR;
     }
 
-    // Синхронизируем позицию знаков опасного поворота при переключении сложности в меню без пересборки трека
-    if (seg.sprites.length > 0) {
-      for (let s = 0; s < seg.sprites.length; s++) {
-        const sp = seg.sprites[s];
-        if (sp.type === 'chevron_right' || sp.type === 'chevron_left') {
-          const signSide = sp.offset < 0 ? -1 : 1;
-          const sideHasRail = signSide < 0 ? seg.guardrailLeft : seg.guardrailRight;
-          sp.offset = signSide * (sideHasRail ? 1.38 : 1.30);
-        }
+    for (let s = 0; s < seg.sprites.length; s++) {
+      const sp = seg.sprites[s];
+      if (sp.type === 'chevron_right' || sp.type === 'chevron_left') {
+        const signSide = sp.offset < 0 ? -1 : 1;
+        const sideHasRail = signSide < 0 ? seg.guardrailLeft : seg.guardrailRight;
+        sp.offset = signSide * (sideHasRail ? 1.38 : 1.30);
       }
     }
   }
 }
 
 /**
- * Расставляет внешние защитные отбойники на крутых виражах кольцевой трассы в режиме «Легко»
+ * Расставляет защитные отбойники на внешних радиусах крутых поворотов кольцевой трассы в режиме «Легко».
  */
 export function applySharpTurnGuardrails(curveThreshold) {
   const segments = state.segments;
-  if (!segments.length) return;
   const total = segments.length;
+  if (!total) return;
 
   for (let i = 0; i < total; i++) {
     segments[i].guardrailLeft = false;
@@ -397,11 +396,8 @@ export function applySharpTurnGuardrails(curveThreshold) {
       const isRightTurn = seg.curve > 0;
       for (let pad = -GUARDRAIL_LEAD_PAD_SEGS; pad <= GUARDRAIL_LEAD_PAD_SEGS; pad++) {
         const idx = (n + pad + total) % total;
-        if (isRightTurn) {
-          segments[idx].guardrailLeft = true;
-        } else {
-          segments[idx].guardrailRight = true;
-        }
+        if (isRightTurn) segments[idx].guardrailLeft = true;
+        else segments[idx].guardrailRight = true;
       }
     }
   }
@@ -412,12 +408,11 @@ export function applySharpTurnGuardrails(curveThreshold) {
 }
 
 /**
- * Классическая бесконечная шоссейная петля для режимов свободного заезда ('oneway' и 'oncoming').
- * Интеграл кривизны и профиль высот точно замкнуты в ноль, исключая дрейф горизонта и солнца на последующих кругах.
+ * Генерирует замкнутую петлю прибрежного шоссе для режимов 'oneway' и 'oncoming'.
  */
 export function buildTrack() {
   state.segments = [];
-  skidWriteIdx = 0;
+  state.skidWriteIdx = 0;
 
   addRoad(15, 65, 15, 0, 0);
   addRoad(40, 85, 40, 2.1, 8);
@@ -430,7 +425,6 @@ export function buildTrack() {
   addRoad(35, 75, 35, -3.1, -5);
   addRoad(50, 110, 50, 2.5, 9);
 
-  // Вычисляем точный замыкающий поворот, чтобы суммарный угловой сдвиг горизонта за круг был строго равен 0
   let sumCurve = 0;
   for (let i = 0; i < state.segments.length; i++) {
     sumCurve += state.segments[i].curve;
@@ -443,10 +437,8 @@ export function buildTrack() {
   const segments = state.segments;
   const totalSegs = segments.length;
   closeTrackElevationLoop(segments);
-
   state.trackLength = totalSegs * SEGMENT_LENGTH;
 
-  // Равномерная расстановка чекпоинтов с гарантированным совпадением последнего с сегментом 0
   const cpCount = Math.max(1, Math.round(totalSegs / CHECKPOINT_INTERVAL));
   for (let c = 1; c <= cpCount; c++) {
     const cpIdx = Math.round((c * totalSegs) / cpCount) % totalSegs;
@@ -455,7 +447,6 @@ export function buildTrack() {
   }
 
   for (let n = 0; n < totalSegs; n++) {
-    // Расширенная чистая зона (±3 сегмента) вокруг арок исключает клиппинг пальм и фонарей с опорами
     let nearCheckpoint = false;
     for (let pad = -3; pad <= 3; pad++) {
       if (segments[(n + pad + totalSegs) % totalSegs].isCheckpoint) {
@@ -469,12 +460,10 @@ export function buildTrack() {
       addSprite(n, 'palm', -1.42 - Math.random() * 0.45);
       addSprite(n, 'palm', 1.42 + Math.random() * 0.45);
     }
-
     if (n % 18 === 4) {
       addSprite(n, 'lamp', -1.24);
       addSprite(n, 'lamp', 1.24);
     }
-
     if (n % 55 === 20) {
       const side = (Math.floor(n / 55) % 2 === 0) ? -1.62 : 1.62;
       addSprite(n, 'billboard', side);
@@ -482,53 +471,47 @@ export function buildTrack() {
   }
 }
 
-function evalCatmullRomAxis(v0, v1, v2, v3, t, t2, t3) {
-  return 0.5 * (
-    (2 * v1) +
-    (-v0 + v2) * t +
-    (2 * v0 - 5 * v1 + 4 * v2 - v3) * t2 +
-    (-v0 + 3 * v1 - 3 * v2 + v3) * t3
-  );
-}
-
 /**
- * Равномерная передискретизация замкнутого контура в типизированные буферы (без аллокации объектов)
+ * Равномерная передискретизация замкнутого полигона по длине дуги в типизированные буферы.
  */
 function resampleClosedLoopFlat(srcX, srcY, srcCount, dstX, dstY, numSegments, cumLenBuf) {
   cumLenBuf[0] = 0;
   let totalArc = 0;
   for (let i = 0; i < srcCount; i++) {
-    const nextIdx = (i + 1) % srcCount;
+    const nextIdx = i + 1 === srcCount ? 0 : i + 1;
     totalArc += Math.hypot(srcX[nextIdx] - srcX[i], srcY[nextIdx] - srcY[i]);
     cumLenBuf[i + 1] = totalArc;
   }
 
   let rawIdx = 0;
+  const stepArc = totalArc / numSegments;
   for (let i = 0; i < numSegments; i++) {
-    const targetS = (i / numSegments) * totalArc;
+    const targetS = i * stepArc;
     while (rawIdx < srcCount - 1 && cumLenBuf[rawIdx + 1] < targetS) {
       rawIdx++;
     }
     const segStartS = cumLenBuf[rawIdx];
-    const segEndS = cumLenBuf[rawIdx + 1];
-    const frac = segEndS > segStartS ? (targetS - segStartS) / (segEndS - segStartS) : 0;
-    const nextIdx = (rawIdx + 1) % srcCount;
-    dstX[i] = MathUtil.lerp(srcX[rawIdx], srcX[nextIdx], frac);
-    dstY[i] = MathUtil.lerp(srcY[rawIdx], srcY[nextIdx], frac);
+    const spanS = cumLenBuf[rawIdx + 1] - segStartS;
+    const frac = spanS > 1e-9 ? (targetS - segStartS) / spanS : 0;
+    const nextIdx = rawIdx + 1 === srcCount ? 0 : rawIdx + 1;
+    dstX[i] = srcX[rawIdx] + (srcX[nextIdx] - srcX[rawIdx]) * frac;
+    dstY[i] = srcY[rawIdx] + (srcY[nextIdx] - srcY[rawIdx]) * frac;
   }
 }
 
+/**
+ * Вычисляет путевые углы и межсегментные приращения курса за O(N) без тригонометрического вызова sin/cos.
+ */
 function computeClosedLoopTurnAnglesFlat(ptsX, ptsY, n, headingsOut, dThetasOut) {
   for (let i = 0; i < n; i++) {
-    const nextIdx = (i + 1) % n;
+    const nextIdx = i + 1 === n ? 0 : i + 1;
     headingsOut[i] = Math.atan2(ptsY[nextIdx] - ptsY[i], ptsX[nextIdx] - ptsX[i]);
   }
 
   let maxAbsTurn = 0;
   for (let i = 0; i < n; i++) {
-    const nextHeading = headingsOut[(i + 1) % n];
-    const diff = nextHeading - headingsOut[i];
-    const dt = Math.atan2(Math.sin(diff), Math.cos(diff));
+    const nextIdx = i + 1 === n ? 0 : i + 1;
+    const dt = MathUtil.normalizeAngle(headingsOut[nextIdx] - headingsOut[i]);
     dThetasOut[i] = dt;
     const absDt = Math.abs(dt);
     if (absDt > maxAbsTurn) maxAbsTurn = absDt;
@@ -537,148 +520,342 @@ function computeClosedLoopTurnAnglesFlat(ptsX, ptsY, n, headingsOut, dThetasOut)
 }
 
 /**
- * Процедурная генерация замкнутого кольцевого трека с гладким профилем высот и кривизны.
- * Полностью детерминирована от state.circuitSeedId (одинаковый ТРЕК #XXXX даёт идентичную трассу и рельеф).
+ * Линейное O(N) сглаживание контура скользящим окном через префиксные суммы:
+ * позволяет задавать как глобальное окно, так и локальное расширение окна winBuf[i] только на острых пиках,
+ * сохраняя прямые, шиканы и S-связки чёткими без размытия всей трассы в овал.
+ */
+function smoothClosedLoopPrefix(srcX, srcY, dstX, dstY, n, fixedHalfWin, winBuf) {
+  const pad = MAX_SMOOTH_HALF_WIN;
+  const totalPref = n + pad * 2;
+  _prefX[0] = 0;
+  _prefY[0] = 0;
+
+  for (let k = 0; k < totalPref; k++) {
+    let idx = k - pad;
+    if (idx < 0) idx += n;
+    else if (idx >= n) idx -= n;
+    _prefX[k + 1] = _prefX[k] + srcX[idx];
+    _prefY[k + 1] = _prefY[k] + srcY[idx];
+  }
+
+  for (let i = 0; i < n; i++) {
+    const w = winBuf ? winBuf[i] : fixedHalfWin;
+    const inv = 1 / (2 * w + 1);
+    const center = i + pad;
+    dstX[i] = (_prefX[center + w + 1] - _prefX[center - w]) * inv;
+    dstY[i] = (_prefY[center + w + 1] - _prefY[center - w]) * inv;
+  }
+}
+
+function pickWeightedFeature(weights, rand, prevFeature) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const roll = rand();
+    let acc = 0;
+    let chosen = weights.length - 1;
+    for (let i = 0; i < weights.length; i++) {
+      acc += weights[i];
+      if (roll <= acc) {
+        chosen = i;
+        break;
+      }
+    }
+    if (chosen !== prevFeature || attempt === 4) return chosen;
+  }
+  return 0;
+}
+
+/**
+ * Строит последовательность угловых вершин гоночных секторов:
+ * комбинирует прямые хорды, глубокие шпильки, стадионные секции, S-эски, шиканы и затяжные дуги.
+ * Монотонность полярного угла гарантирует 0 самопересечений на любом сиде.
+ */
+function buildCircuitSectorNodes(rand, styleIdx) {
+  const weights = CIRCUIT_STYLE_WEIGHTS[styleIdx] || CIRCUIT_STYLE_WEIGHTS[5];
+  const featureCount = 7 + Math.floor(rand() * 3); // 7..9 разнообразных секторов помимо стартовой прямой
+  const nodes = [];
+  let prevFeature = -1;
+
+  const pushNode = (w, r, isArc = false) => {
+    nodes.push({ w, r: MathUtil.clamp(r, 0.38, 1.34), isArc });
+  };
+
+  for (let f = 0; f < featureCount; f++) {
+    const feat = pickWeightedFeature(weights, rand, prevFeature);
+    prevFeature = feat;
+
+    if (feat === 0) {
+      // 0: Скоростная прямая с жёстким торможением в глубокую шпильку
+      const outerR = 1.12 + rand() * 0.14;
+      const apexR = 0.42 + rand() * 0.16;
+      pushNode(0.46 + rand() * 0.18, outerR, false);
+      pushNode(0.14 + rand() * 0.05, apexR, false);
+      pushNode(0.06 + rand() * 0.03, apexR + (rand() - 0.5) * 0.04, true);
+      pushNode(0.24 + rand() * 0.10, 1.06 + rand() * 0.14, false);
+    } else if (feat === 1) {
+      // 1: Внутренний стадионный комплекс (поворот внутрь -> внутренняя дуга -> шпилька -> выход)
+      const innerR = 0.58 + rand() * 0.12;
+      pushNode(0.32 + rand() * 0.10, 1.14 + rand() * 0.10, false);
+      pushNode(0.13, innerR, false);
+      pushNode(0.14, innerR + 0.06, true);
+      pushNode(0.14, innerR - 0.10, true);
+      pushNode(0.26 + rand() * 0.08, 1.10 + rand() * 0.12, false);
+    } else if (feat === 2) {
+      // 2: Ритмичная змейка S-поворотов (Esses)
+      const swings = 3 + Math.floor(rand() * 3); // 3..5 перекладок руля подряд
+      let highSide = rand() < 0.5;
+      for (let s = 0; s < swings; s++) {
+        const r = highSide ? (1.10 + rand() * 0.14) : (0.72 + rand() * 0.12);
+        pushNode(0.15 + rand() * 0.04, r, false);
+        highSide = !highSide;
+      }
+    } else if (feat === 3) {
+      // 3: Прямая с перекладкой «автобусная остановка» (шикана)
+      const baseR = 1.04 + rand() * 0.12;
+      const dirSign = rand() < 0.5 ? 1 : -1;
+      pushNode(0.34 + rand() * 0.12, baseR, false);
+      pushNode(0.075, baseR - dirSign * 0.20, false);
+      pushNode(0.075, baseR + dirSign * 0.18, false);
+      pushNode(0.32 + rand() * 0.12, 1.06 + rand() * 0.12, false);
+    } else if (feat === 4) {
+      // 4: Затяжной скоростной вираж (Parabolica — открывающийся или закрывающийся радиус)
+      const rStart = 0.96 + rand() * 0.26;
+      const rEnd = 0.96 + rand() * 0.26;
+      const steps = 4;
+      for (let s = 1; s <= steps; s++) {
+        pushNode(0.16, MathUtil.lerp(rStart, rEnd, s / steps), true);
+      }
+    } else if (feat === 5) {
+      // 5: Двойной апекс с коротким прямиком между вершинами
+      const peakR = 1.14 + rand() * 0.12;
+      pushNode(0.26 + rand() * 0.08, peakR, false);
+      pushNode(0.15, peakR - (0.20 + rand() * 0.08), false);
+      pushNode(0.15, peakR + (rand() - 0.5) * 0.06, false);
+      pushNode(0.22, 1.02 + rand() * 0.10, false);
+    } else {
+      // 6: Длинная слипстрим-прямая с быстрым изломом (kink) и крутым торможением в конце
+      pushNode(0.42 + rand() * 0.14, 1.02 + rand() * 0.10, false);
+      pushNode(0.40 + rand() * 0.14, 1.18 + rand() * 0.12, false);
+      pushNode(0.14, 0.88 + rand() * 0.12, false);
+    }
+  }
+
+  return nodes;
+}
+
+/**
+ * Процедурная генерация протяжённого кольцевого трека (~2.4–3.2 км, ~32–44 сек на круг):
+ * полностью детерминирована от state.circuitSeedId, поддерживает случайное направление обхода (CW/CCW),
+ * произвольную ориентацию стартовой прямой, 6 макро-форм и разнообразные комбинации поворотов.
  */
 export function buildCircuitTrack(explicitSeed = null) {
   state.segments = [];
   state.minimapCacheKey = '';
-  skidWriteIdx = 0;
+  state.skidWriteIdx = 0;
   state.circuitSeedId = Number.isInteger(explicitSeed)
     ? explicitSeed
     : (1000 + Math.floor(Math.random() * 9000));
 
   const rand = createSeededRandom(state.circuitSeedId);
-  const numCtrl = 12;
-  const aspectStretch = 1.24 + rand() * 0.34;
 
-  const weights = new Float64Array(numCtrl);
+  // Протяжённость круга увеличена в ~3.45x относительно старых 520..660 сегментов (~1800..2350 сегментов)
+  const patternCycle = RUMBLE_LENGTH * 2;
+  const cfgMin = GAME_CONFIG.circuit.minSegments || 1800;
+  const cfgMax = GAME_CONFIG.circuit.maxSegments || 2350;
+  const effMin = cfgMin < 1000 ? Math.round(cfgMin * 3.45) : cfgMin;
+  const effMax = cfgMax < 1000 ? Math.round(cfgMax * 3.55) : cfgMax;
+  const minSegs = Math.ceil(effMin / patternCycle) * patternCycle;
+  const maxSegs = Math.floor(Math.max(minSegs, effMax) / patternCycle) * patternCycle;
+  const cycleSteps = Math.max(0, Math.floor((maxSegs - minSegs) / patternCycle));
+  const numSegments = minSegs + Math.floor(rand() * (cycleSteps + 1)) * patternCycle;
+
+  // Макро-геометрия автодрома: стиль, направление движения (CW/CCW), поворот на карте, пропорции и сдвиг
+  const styleIdx = Math.floor(rand() * CIRCUIT_STYLE_WEIGHTS.length);
+  const turnDir = rand() < 0.5 ? 1 : -1;
+  const baseRot = rand() * TAU;
+  const aspectX = 1.06 + rand() * 0.42;
+  const aspectY = 0.86 + rand() * 0.30;
+  const shearX = (rand() - 0.5) * 0.28;
+
+  // Гармоники общей формы (треугольная, L-образная, фасолевидная, гантелевидная и т.д.)
+  const envA1 = 0.06 + rand() * 0.14;
+  const envA2 = 0.08 + rand() * 0.16;
+  const envA3 = (styleIdx === 1 || styleIdx === 3 ? 0.10 : 0.03) + rand() * 0.11;
+  const envP1 = rand() * TAU;
+  const envP2 = rand() * TAU;
+  const envP3 = rand() * TAU;
+
+  const evalMacroPoint = (phi, rNorm, outObj) => {
+    const env = MathUtil.clamp(
+      1.0 +
+        envA1 * Math.cos(phi + envP1) +
+        envA2 * Math.cos(2 * phi + envP2) +
+        envA3 * Math.cos(3 * phi + envP3),
+      0.68,
+      1.38
+    );
+    const ang = baseRot + turnDir * phi;
+    const rad = rNorm * env;
+    const y = Math.sin(ang) * rad * aspectY;
+    const x = Math.cos(ang) * rad * aspectX + y * shearX;
+    outObj.x = x;
+    outObj.y = y;
+  };
+
+  // Стартовая прямая занимает умеренные ~8–10% круга (достаточно для решётки из 8 болидов и разгона к 1-му виражу)
+  const startSpanRad = 0.44 + rand() * 0.12;
+  const startGridFrac = 0.42; // 42% прямой позади линии старта под решётку, 58% впереди до 1-го поворота
+  const startPhiA = -startSpanRad * startGridFrac;
+  const startPhiB = startSpanRad * (1 - startGridFrac);
+  const startR = 1.06 + rand() * 0.08;
+
+  const sectorNodes = buildCircuitSectorNodes(rand, styleIdx);
   let weightSum = 0;
-  for (let k = 0; k < numCtrl; k++) {
-    const isStartZone = k === 0 || k === 1 || k === numCtrl - 1;
-    const w = isStartZone ? 1.15 : (0.84 + rand() * 0.38);
-    weights[k] = w;
-    weightSum += w;
+  for (let i = 0; i < sectorNodes.length; i++) {
+    weightSum += sectorNodes[i].w;
   }
 
-  const angles = new Float64Array(numCtrl);
-  let accAngle = 0;
-  for (let k = 0; k < numCtrl; k++) {
-    angles[k] = accAngle;
-    accAngle += (weights[k] / weightSum) * Math.PI * 2;
-  }
+  // Строим опорные вершины секторов по кругу от конца стартовой прямой (startPhiB) до её начала (TAU + startPhiA)
+  const availAngle = TAU - startSpanRad;
+  const anchors = [];
+  const tmpPt = { x: 0, y: 0 };
 
-  const radii = new Float64Array(numCtrl);
-  radii.fill(1.0);
-  let idx = 2;
-  while (idx <= numCtrl - 3) {
-    const featureRoll = rand();
-    if (featureRoll < 0.44 && idx <= numCtrl - 5) {
-      radii[idx] = 1.18 + rand() * 0.10;
-      radii[idx + 1] = 0.68 + rand() * 0.10;
-      radii[idx + 2] = 1.16 + rand() * 0.10;
-      idx += 3;
-    } else if (featureRoll < 0.76 && idx <= numCtrl - 6) {
-      radii[idx] = 1.16 + rand() * 0.10;
-      radii[idx + 1] = 0.72 + rand() * 0.10;
-      radii[idx + 2] = 1.14 + rand() * 0.10;
-      radii[idx + 3] = 0.70 + rand() * 0.10;
-      idx += 4;
+  evalMacroPoint(startPhiA, startR, tmpPt);
+  const startPtA = { x: tmpPt.x, y: tmpPt.y, phi: startPhiA, r: startR, isArc: false };
+
+  evalMacroPoint(startPhiB, startR, tmpPt);
+  const startPtB = { x: tmpPt.x, y: tmpPt.y, phi: startPhiB, r: startR, isArc: false };
+
+  anchors.push(startPtB);
+  let accPhi = startPhiB;
+  for (let i = 0; i < sectorNodes.length; i++) {
+    const nd = sectorNodes[i];
+    accPhi += (nd.w / weightSum) * availAngle;
+    // Последний узел перед возвратом на стартовую прямую плавно подводит к началу стартовой хорды startPtA
+    if (i === sectorNodes.length - 1) {
+      anchors.push({
+        x: startPtA.x,
+        y: startPtA.y,
+        phi: TAU + startPhiA,
+        r: startR,
+        isArc: false
+      });
     } else {
-      radii[idx] = rand() < 0.5 ? (0.70 + rand() * 0.10) : (1.18 + rand() * 0.10);
-      idx += 1;
+      evalMacroPoint(accPhi, nd.r, tmpPt);
+      anchors.push({ x: tmpPt.x, y: tmpPt.y, phi: accPhi, r: nd.r, isArc: nd.isArc });
     }
   }
 
-  const ctrlX = new Float64Array(numCtrl);
-  const ctrlY = new Float64Array(numCtrl);
-  for (let k = 0; k < numCtrl; k++) {
-    const phi = angles[k];
-    ctrlX[k] = Math.cos(phi) * radii[k] * aspectStretch;
-    ctrlY[k] = Math.sin(phi) * radii[k];
-  }
+  // Дискретизация контура с началом строго на линии старта/финиша (42% вдоль стартовой прямой)
+  const subPerEdge = 36;
+  const startPostSteps = 28;
+  const startPreSteps = 20;
+  const rawCount = startPostSteps + (anchors.length - 1) * subPerEdge + startPreSteps;
+  ensureTrackScratchBuffers(rawCount, numSegments);
 
-  const startStraightX = aspectStretch * 1.05;
-  ctrlX[0] = startStraightX;
-  ctrlY[0] = 0;
-  ctrlX[1] = startStraightX;
-  ctrlY[1] = Math.sin(angles[1]) * 1.05;
-  ctrlX[numCtrl - 1] = startStraightX;
-  ctrlY[numCtrl - 1] = Math.sin(angles[numCtrl - 1]) * 1.05;
-
-  const samplesPerSpan = 220;
-  const rawCount = numCtrl * samplesPerSpan;
-  const rawX = new Float64Array(rawCount);
-  const rawY = new Float64Array(rawCount);
+  const startLineX = MathUtil.lerp(startPtA.x, startPtB.x, startGridFrac);
+  const startLineY = MathUtil.lerp(startPtA.y, startPtB.y, startGridFrac);
 
   let rawWrite = 0;
-  for (let i = 0; i < numCtrl; i++) {
-    const i0 = (i - 1 + numCtrl) % numCtrl;
-    const i1 = i;
-    const i2 = (i + 1) % numCtrl;
-    const i3 = (i + 2) % numCtrl;
-    for (let s = 0; s < samplesPerSpan; s++) {
-      const t = s / samplesPerSpan;
-      const t2 = t * t;
-      const t3 = t2 * t;
-      rawX[rawWrite] = evalCatmullRomAxis(ctrlX[i0], ctrlX[i1], ctrlX[i2], ctrlX[i3], t, t2, t3);
-      rawY[rawWrite] = evalCatmullRomAxis(ctrlY[i0], ctrlY[i1], ctrlY[i2], ctrlY[i3], t, t2, t3);
+  // 1) Часть стартовой прямой после линии старта до входа в 1-й поворот
+  for (let s = 0; s < startPostSteps; s++) {
+    const t = s / startPostSteps;
+    _rawX[rawWrite] = MathUtil.lerp(startLineX, startPtB.x, t);
+    _rawY[rawWrite] = MathUtil.lerp(startLineY, startPtB.y, t);
+    rawWrite++;
+  }
+
+  // 2) Все гоночные сектора по кругу (прямые хорды дают нулевую кривизну, дуги — плавные виражи)
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const a0 = anchors[i];
+    const a1 = anchors[i + 1];
+    for (let s = 0; s < subPerEdge; s++) {
+      const t = s / subPerEdge;
+      if (a1.isArc) {
+        const phi = MathUtil.lerp(a0.phi, a1.phi, t);
+        const r = MathUtil.easeInOut(a0.r, a1.r, t);
+        evalMacroPoint(phi, r, tmpPt);
+        _rawX[rawWrite] = tmpPt.x;
+        _rawY[rawWrite] = tmpPt.y;
+      } else {
+        _rawX[rawWrite] = a0.x + (a1.x - a0.x) * t;
+        _rawY[rawWrite] = a0.y + (a1.y - a0.y) * t;
+      }
       rawWrite++;
     }
   }
 
-  // Квантуем длину круга кратно полному циклу пунктира разметки (2 * RUMBLE_LENGTH = 10) для бесшовного стыка
-  const patternCycle = RUMBLE_LENGTH * 2;
-  const minSegs = Math.ceil(GAME_CONFIG.circuit.minSegments / patternCycle) * patternCycle;
-  const maxSegs = Math.floor(GAME_CONFIG.circuit.maxSegments / patternCycle) * patternCycle;
-  const cycleSteps = Math.max(0, Math.floor((maxSegs - minSegs) / patternCycle));
-  const numSegments = minSegs + Math.floor(rand() * (cycleSteps + 1)) * patternCycle;
-
-  const loopX = new Float64Array(numSegments);
-  const loopY = new Float64Array(numSegments);
-  const smoothX = new Float64Array(numSegments);
-  const smoothY = new Float64Array(numSegments);
-  const rawCumLen = new Float64Array(rawCount + 1);
-  const loopCumLen = new Float64Array(numSegments + 1);
-  const headings = new Float64Array(numSegments);
-  const dThetas = new Float64Array(numSegments);
-
-  resampleClosedLoopFlat(rawX, rawY, rawCount, loopX, loopY, numSegments, rawCumLen);
-  // Ограничиваем максимальную кривизну для честной физики и точного соответствия 3D-дороги контуру миникарты
-  const maxAllowedTurnRad = MAX_CIRCUIT_CURVE / SEGMENT_LENGTH;
-  let maxAbsTurn = computeClosedLoopTurnAnglesFlat(loopX, loopY, numSegments, headings, dThetas);
-  let smoothPasses = 0;
-
-  // Равномерное 7-точечное сглаживание [1, 3, 6, 8, 6, 3, 1]/28 быстро доводит углы контура до maxAllowedTurnRad
-  while (maxAbsTurn > maxAllowedTurnRad && smoothPasses < 140) {
-    smoothPasses++;
-    for (let i = 0; i < numSegments; i++) {
-      const m3 = (i - 3 + numSegments) % numSegments;
-      const m2 = (i - 2 + numSegments) % numSegments;
-      const m1 = (i - 1 + numSegments) % numSegments;
-      const p1 = (i + 1) % numSegments;
-      const p2 = (i + 2) % numSegments;
-      const p3 = (i + 3) % numSegments;
-
-      smoothX[i] = (
-        loopX[m3] + 3 * loopX[m2] + 6 * loopX[m1] +
-        8 * loopX[i] +
-        6 * loopX[p1] + 3 * loopX[p2] + loopX[p3]
-      ) / 28;
-      smoothY[i] = (
-        loopY[m3] + 3 * loopY[m2] + 6 * loopY[m1] +
-        8 * loopY[i] +
-        6 * loopY[p1] + 3 * loopY[p2] + loopY[p3]
-      ) / 28;
-    }
-    resampleClosedLoopFlat(smoothX, smoothY, numSegments, loopX, loopY, numSegments, loopCumLen);
-    maxAbsTurn = computeClosedLoopTurnAnglesFlat(loopX, loopY, numSegments, headings, dThetas);
+  // 3) Выход на стартовую прямую и зона стартовой решётки до замыкания в seg[0]
+  for (let s = 0; s < startPreSteps; s++) {
+    const t = s / startPreSteps;
+    _rawX[rawWrite] = MathUtil.lerp(startPtA.x, startLineX, t);
+    _rawY[rawWrite] = MathUtil.lerp(startPtA.y, startLineY, t);
+    rawWrite++;
   }
 
+  resampleClosedLoopFlat(_rawX, _rawY, rawCount, _loopX, _loopY, numSegments, _rawCumLen);
+
+  // Лёгкая начальная полировка входов/выходов виражей (3 прохода малого окна сохраняют прямые и шиканы)
+  for (let p = 0; p < 3; p++) {
+    smoothClosedLoopPrefix(_loopX, _loopY, _smoothX, _smoothY, numSegments, 4, null);
+    const tmpX = _loopX; _loopX = _smoothX; _smoothX = tmpX;
+    const tmpY = _loopY; _loopY = _smoothY; _smoothY = tmpY;
+  }
+  resampleClosedLoopFlat(_loopX, _loopY, numSegments, _smoothX, _smoothY, numSegments, _loopCumLen);
+  {
+    const tmpX = _loopX; _loopX = _smoothX; _smoothX = tmpX;
+    const tmpY = _loopY; _loopY = _smoothY; _smoothY = tmpY;
+  }
+
+  // Адаптивное сглаживание по локальному бюджету кривизны: скругляет только слишком узкие пики шпилек,
+  // не размывая прямые, шиканы и S-связки на остальной части трассы
+  const maxAllowedTurnRad = (MAX_CIRCUIT_CURVE * 0.98) / SEGMENT_LENGTH;
+  let maxAbsTurn = computeClosedLoopTurnAnglesFlat(_loopX, _loopY, numSegments, _headings, _dThetas);
+  let adaptPass = 0;
+
+  while (maxAbsTurn > maxAllowedTurnRad && adaptPass < 24) {
+    adaptPass++;
+    for (let i = 0; i < numSegments; i++) {
+      const absDt = Math.abs(_dThetas[i]);
+      if (absDt > maxAllowedTurnRad * 0.90) {
+        const excess = Math.min(1, (absDt - maxAllowedTurnRad * 0.85) / (maxAllowedTurnRad * 1.5));
+        _winHalf[i] = Math.round(6 + excess * (MAX_SMOOTH_HALF_WIN - 6));
+      } else {
+        _winHalf[i] = 1;
+      }
+    }
+
+    // Двухпроходная пирамидальная огибающая гарантирует |win[i+1] - win[i]| <= 1 без изломов кривизны
+    for (let k = 0; k < numSegments * 2; k++) {
+      const curr = k % numSegments;
+      const prev = curr === 0 ? numSegments - 1 : curr - 1;
+      if (_winHalf[prev] - 1 > _winHalf[curr]) _winHalf[curr] = _winHalf[prev] - 1;
+    }
+    for (let k = numSegments * 2 - 1; k >= 0; k--) {
+      const curr = k % numSegments;
+      const next = curr + 1 === numSegments ? 0 : curr + 1;
+      if (_winHalf[next] - 1 > _winHalf[curr]) _winHalf[curr] = _winHalf[next] - 1;
+    }
+
+    smoothClosedLoopPrefix(_loopX, _loopY, _smoothX, _smoothY, numSegments, 0, _winHalf);
+    if (adaptPass % 4 === 0) {
+      resampleClosedLoopFlat(_smoothX, _smoothY, numSegments, _loopX, _loopY, numSegments, _loopCumLen);
+    } else {
+      const tmpX = _loopX; _loopX = _smoothX; _smoothX = tmpX;
+      const tmpY = _loopY; _loopY = _smoothY; _smoothY = tmpY;
+    }
+    maxAbsTurn = computeClosedLoopTurnAnglesFlat(_loopX, _loopY, numSegments, _headings, _dThetas);
+  }
+
+  // Финальная равномерная передискретизация и микро-сглаживание C2-переходов
+  smoothClosedLoopPrefix(_loopX, _loopY, _smoothX, _smoothY, numSegments, 2, null);
+  resampleClosedLoopFlat(_smoothX, _smoothY, numSegments, _loopX, _loopY, numSegments, _loopCumLen);
+  computeClosedLoopTurnAnglesFlat(_loopX, _loopY, numSegments, _headings, _dThetas);
+
+  // Вписываем контур в нормализованный квадрат [0..1] × [0..1] для миникарты HUD
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   for (let i = 0; i < numSegments; i++) {
-    const px = loopX[i];
-    const py = loopY[i];
+    const px = _loopX[i];
+    const py = _loopY[i];
     if (px < minX) minX = px;
     if (px > maxX) maxX = px;
     if (py < minY) minY = py;
@@ -690,27 +867,35 @@ export function buildCircuitTrack(explicitSeed = null) {
   const padX = (maxSpan - spanX) * 0.5;
   const padY = (maxSpan - spanY) * 0.5;
 
-  const hillPhase1 = rand() * Math.PI * 2;
-  const hillPhase2 = rand() * Math.PI * 2;
-  const hillAmp1 = (6 + rand() * 8) * SEGMENT_LENGTH;
-  const hillAmp2 = (3 + rand() * 5) * SEGMENT_LENGTH;
+  // Многочастотный рельеф высот, масштабированный под 3.5x длину круга (живые подъёмы и гребни)
+  const freq1 = 2 + Math.floor(rand() * 2); // 2..3 длинные волны
+  const freq2 = 5 + Math.floor(rand() * 2); // 5..6 средних холмов
+  const freq3 = 8 + Math.floor(rand() * 3); // 8..10 локальных перегибов
+  const phase1 = rand() * TAU;
+  const phase2 = rand() * TAU;
+  const phase3 = rand() * TAU;
+  const amp1 = (11 + rand() * 11) * SEGMENT_LENGTH;
+  const amp2 = (6 + rand() * 7) * SEGMENT_LENGTH;
+  const amp3 = (2.5 + rand() * 3.5) * SEGMENT_LENGTH;
 
   for (let i = 0; i < numSegments; i++) {
     const tNext = ((i + 1) % numSegments) / numSegments;
     const edgeDist = Math.min(tNext, 1 - tNext);
-    const hillEnvelope = Math.min(1, Math.pow(edgeDist / 0.08, 2));
+    // Горизонтальная площадка в зоне стартовой решётки (~60 сегментов вокруг линии старта)
+    const hillEnvelope = Math.min(1, Math.pow(edgeDist / 0.032, 2));
     const worldY = (
-      hillAmp1 * Math.sin(2 * Math.PI * tNext + hillPhase1) +
-      hillAmp2 * Math.sin(4 * Math.PI * tNext + hillPhase2)
+      amp1 * Math.sin(TAU * freq1 * tNext + phase1) +
+      amp2 * Math.sin(TAU * freq2 * tNext + phase2) +
+      amp3 * Math.sin(TAU * freq3 * tNext + phase3)
     ) * hillEnvelope;
 
-    const curveVal = MathUtil.clamp(dThetas[i] * SEGMENT_LENGTH, -MAX_CIRCUIT_CURVE, MAX_CIRCUIT_CURVE);
+    const curveVal = MathUtil.clamp(_dThetas[i] * SEGMENT_LENGTH, -MAX_CIRCUIT_CURVE, MAX_CIRCUIT_CURVE);
     addSegment(curveVal, worldY, true);
 
     const seg = state.segments[i];
-    seg.mapX = (loopX[i] - minX + padX) / maxSpan;
-    seg.mapY = (loopY[i] - minY + padY) / maxSpan;
-    seg.mapHeading = headings[i];
+    seg.mapX = (_loopX[i] - minX + padX) / maxSpan;
+    seg.mapY = (_loopY[i] - minY + padY) / maxSpan;
+    seg.mapHeading = _headings[i];
   }
 
   const segments = state.segments;
@@ -726,23 +911,20 @@ export function buildCircuitTrack(explicitSeed = null) {
 
   for (let n = 0; n < totalSegs; n++) {
     const seg = segments[n];
-    // Свободная от декораций зона ±3 сегмента вокруг стартовой арки исключает наложение фонарей на опоры
     const nearStartFinish = n <= 3 || n >= totalSegs - 3;
 
-    if (!nearStartFinish && Math.abs(seg.curve) > 5.6 && n % 5 === 0) {
+    if (!nearStartFinish && Math.abs(seg.curve) > 5.4 && n % 5 === 0) {
       const signSide = seg.curve > 0 ? -1 : 1;
       const sideHasRail = signSide < 0 ? seg.guardrailLeft : seg.guardrailRight;
       const signOffset = sideHasRail ? 1.38 : 1.30;
       addSprite(n, seg.curve > 0 ? 'chevron_right' : 'chevron_left', signSide * signOffset);
     }
 
-    // В ночном городе уличные фонари стоят чуть плотнее, усиливая ритм и блики на асфальте
     if (!nearStartFinish && n % 16 === 6) {
       addSprite(n, 'lamp', -1.34);
       addSprite(n, 'lamp', 1.34);
     }
 
-    // Второй слой застройки (спрайтовые небоскрёбы позади 3D-кварталов) с шахматным ритмом по обе стороны
     if (n % 8 === 2) {
       const bgLeftVar = (n * 5 + state.circuitSeedId) % 6;
       addSprite(n, 'city_building_bg', -(3.85 + (bgLeftVar % 3) * 0.24), bgLeftVar);
@@ -758,7 +940,7 @@ export function buildCircuitTrack(explicitSeed = null) {
     }
   }
 
-  // Первый слой застройки (ближе к дороге): настоящие 3D-здания с переулками по обе стороны проспекта
+  // Первый слой 3D-кварталов вдоль проспекта с переулками и открытыми городскими площадями
   for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
     const sideSign = sideIdx === 0 ? -1 : 1;
     let cursor = sideIdx === 0 ? 4 : 8;
@@ -773,7 +955,8 @@ export function buildCircuitTrack(explicitSeed = null) {
       const widthNorm = 1.08 + (variant % 4) * 0.09;
       addCityBuilding3D(cursor, sideSign, innerOffset, variant, depthSegs, widthNorm);
 
-      const alleyGap = 4 + ((blockIdx * 3 + sideIdx) % 3);
+      const isPlazaGap = (blockIdx + sideIdx * 4) % 9 === 6;
+      const alleyGap = isPlazaGap ? (10 + (blockIdx % 4)) : (4 + ((blockIdx * 3 + sideIdx) % 3));
       cursor += depthSegs + alleyGap;
       blockIdx++;
     }

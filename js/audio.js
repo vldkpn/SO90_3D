@@ -1,22 +1,21 @@
 import { MathUtil } from './utils.js';
 
 /**
- * Безопасное авто-отключение одноразовых аудио-нод по завершении проигрывания
+ * Автоматически отключает одноразовые аудио-узлы после завершения проигрывания, предотвращая утечки графа.
  */
-function attachAutoDisconnect(sourceNode, ...nodesToDisconnect) {
+function attachAutoDisconnect(sourceNode, ...nodes) {
   sourceNode.onended = () => {
-    for (let i = 0; i < nodesToDisconnect.length; i++) {
-      const node = nodesToDisconnect[i];
-      if (!node) continue;
+    for (let i = 0; i < nodes.length; i++) {
+      if (!nodes[i]) continue;
       try {
-        node.disconnect();
+        nodes[i].disconnect();
       } catch (e) {}
     }
   };
 }
 
 /**
- * Процедурный аудио-синтезатор (Web Audio API)
+ * Процедурный аудио-синтезатор Web Audio API (двигатель, урон, визг шин, гравий и аркадные эффекты).
  */
 export class RetroAudioEngine {
   constructor() {
@@ -49,10 +48,13 @@ export class RetroAudioEngine {
     this.silenceSinceMs = 0;
     this._resuming = false;
     this._suspending = false;
+    this._rattleActive = false;
+    this._noiseActive = false;
+    this._brakeActive = false;
   }
 
   /**
-   * Создаёт, настраивает и запускает постоянный осциллятор с подключением к целевому узлу
+   * Создаёт и запускает непрерывный осциллятор с подключением к указанному узлу.
    */
   _createContinuousOsc(type, freq, destination) {
     const osc = this.ctx.createOscillator();
@@ -64,9 +66,26 @@ export class RetroAudioEngine {
   }
 
   /**
-   * Возобновляет контекст только если он приостановлен политикой автозапуска, экономией энергии или iOS-прерыванием
+   * Создаёт пару «биквадратный фильтр -> узел громкости (0) -> выход контекста».
+   */
+  _createFilterGainStage(filterType, freq, q) {
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = filterType;
+    filter.frequency.value = freq;
+    filter.Q.value = q;
+
+    const gain = this.ctx.createGain();
+    gain.gain.value = 0;
+    filter.connect(gain);
+    gain.connect(this.ctx.destination);
+    return { filter, gain };
+  }
+
+  /**
+   * Пробуждает контекст только при включённом звуке (не перехватывает системный аудиофокус в режиме Mute).
    */
   _resumeIfNeeded() {
+    if (this.muted) return;
     this.silenceSinceMs = 0;
     if (
       this.ctx &&
@@ -81,7 +100,7 @@ export class RetroAudioEngine {
   }
 
   /**
-   * Безопасно переводит работающий AudioContext в спящий режим без дублирования промисов
+   * Переводит активный AudioContext в спящий режим без дублирования промисов.
    */
   _suspendIfRunning() {
     if (this.ctx && !this._suspending && this.ctx.state === 'running') {
@@ -93,17 +112,7 @@ export class RetroAudioEngine {
   }
 
   /**
-   * Мгновенно гасит непрерывные каналы и усыпляет граф Web Audio API при сворачивании вкладки
-   */
-  suspendImmediate() {
-    if (!this.initialized || !this.ctx) return;
-    this._silenceContinuousChannels(this.ctx.currentTime, 0.015, true);
-    this.silenceSinceMs = typeof performance !== 'undefined' ? performance.now() : 1;
-    this._suspendIfRunning();
-  }
-
-  /**
-   * Плавно уводит громкость всех непрерывных каналов в ноль
+   * Плавно гасит все непрерывные звуковые каналы.
    */
   _silenceContinuousChannels(now, timeConstant = 0.05, resetFilterQ = false) {
     if (this.engineGain) this.engineGain.gain.setTargetAtTime(0, now, timeConstant);
@@ -111,9 +120,28 @@ export class RetroAudioEngine {
     if (this.damageRattleGain) this.damageRattleGain.gain.setTargetAtTime(0, now, timeConstant);
     if (this.brakeGain) this.brakeGain.gain.setTargetAtTime(0, now, timeConstant);
     if (this.noiseGain) this.noiseGain.gain.setTargetAtTime(0, now, timeConstant);
+    this._rattleActive = false;
+    this._noiseActive = false;
+    this._brakeActive = false;
   }
 
+  /**
+   * Мгновенно гасит каналы и усыпляет Web Audio при сворачивании вкладки.
+   */
+  suspendImmediate() {
+    if (!this.initialized || !this.ctx) return;
+    if (this.ctx.state === 'running') {
+      this._silenceContinuousChannels(this.ctx.currentTime, 0.015, true);
+    }
+    this.silenceSinceMs = typeof performance !== 'undefined' ? (performance.now() || 1) : 1;
+    this._suspendIfRunning();
+  }
+
+  /**
+   * Ленивая инициализация аудиографа (строго блокируется при выключенном звуке).
+   */
   init() {
+    if (this.muted) return;
     if (this.initialized) {
       this._resumeIfNeeded();
       return;
@@ -126,44 +154,23 @@ export class RetroAudioEngine {
       this._resumeIfNeeded();
 
       // 1. Основной двигатель
-      this.engineFilter = this.ctx.createBiquadFilter();
-      this.engineFilter.type = 'lowpass';
-      this.engineFilter.frequency.value = 280;
-      this.engineFilter.Q.value = 1.0;
-
-      this.engineGain = this.ctx.createGain();
-      this.engineGain.gain.value = 0.0;
-      this.engineFilter.connect(this.engineGain);
-      this.engineGain.connect(this.ctx.destination);
-
+      const eng = this._createFilterGainStage('lowpass', 280, 1.0);
+      this.engineFilter = eng.filter;
+      this.engineGain = eng.gain;
       this.engineOsc = this._createContinuousOsc('sawtooth', 55, this.engineFilter);
       this.engineSubOsc = this._createContinuousOsc('triangle', 27.5, this.engineFilter);
 
-      // 2. Слой повреждённого мотора
-      this.damageBandpass = this.ctx.createBiquadFilter();
-      this.damageBandpass.type = 'bandpass';
-      this.damageBandpass.frequency.value = 640;
-      this.damageBandpass.Q.value = 3.2;
-
-      this.damageRattleGain = this.ctx.createGain();
-      this.damageRattleGain.gain.value = 0.0;
-      this.damageBandpass.connect(this.damageRattleGain);
-      this.damageRattleGain.connect(this.ctx.destination);
-
+      // 2. Металлический стук повреждённого мотора
+      const dmg = this._createFilterGainStage('bandpass', 640, 3.2);
+      this.damageBandpass = dmg.filter;
+      this.damageRattleGain = dmg.gain;
       this.damageRattleOsc = this._createContinuousOsc('sawtooth', 28, this.damageBandpass);
       this.damageKnockOsc = this._createContinuousOsc('square', 82, this.damageBandpass);
 
-      // 3. 8-битный аркадный визг шин при торможении
-      this.brakeFilter = this.ctx.createBiquadFilter();
-      this.brakeFilter.type = 'lowpass';
-      this.brakeFilter.frequency.value = 880;
-      this.brakeFilter.Q.value = 2.4;
-
-      this.brakeGain = this.ctx.createGain();
-      this.brakeGain.gain.value = 0.0;
-      this.brakeFilter.connect(this.brakeGain);
-      this.brakeGain.connect(this.ctx.destination);
-
+      // 3. Аркадный визг шин с частотным вибрато LFO
+      const brk = this._createFilterGainStage('lowpass', 880, 2.4);
+      this.brakeFilter = brk.filter;
+      this.brakeGain = brk.gain;
       this.brakeOsc1 = this._createContinuousOsc('square', 380, this.brakeFilter);
       this.brakeOsc2 = this._createContinuousOsc('sawtooth', 406, this.brakeFilter);
 
@@ -173,7 +180,7 @@ export class RetroAudioEngine {
       this.brakeLfoGain.connect(this.brakeOsc2.frequency);
       this.brakeLfo = this._createContinuousOsc('triangle', 34, this.brakeLfoGain);
 
-      // 4. Генератор белого шума для гравия на обочине и хлопков выхлопа
+      // 4. Белый шум для гравия обочины и прострелов выхлопа
       const bufferSize = this.ctx.sampleRate * 2;
       const noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
       const data = noiseBuffer.getChannelData(0);
@@ -182,20 +189,14 @@ export class RetroAudioEngine {
       }
       this.noiseBuffer = noiseBuffer;
 
-      this.noiseFilter = this.ctx.createBiquadFilter();
-      this.noiseFilter.type = 'bandpass';
-      this.noiseFilter.frequency.value = 460;
-      this.noiseFilter.Q.value = 1.1;
-
-      this.noiseGain = this.ctx.createGain();
-      this.noiseGain.gain.value = 0.0;
+      const nse = this._createFilterGainStage('bandpass', 460, 1.1);
+      this.noiseFilter = nse.filter;
+      this.noiseGain = nse.gain;
 
       this.noiseNode = this.ctx.createBufferSource();
       this.noiseNode.buffer = noiseBuffer;
       this.noiseNode.loop = true;
       this.noiseNode.connect(this.noiseFilter);
-      this.noiseFilter.connect(this.noiseGain);
-      this.noiseGain.connect(this.ctx.destination);
       this.noiseNode.start();
 
       this.initialized = true;
@@ -208,13 +209,16 @@ export class RetroAudioEngine {
     this.muted = !this.muted;
     if (!this.muted) {
       this.init();
-    } else if (this.initialized && this.ctx) {
-      this.silenceSinceMs = 0;
-      this._silenceContinuousChannels(this.ctx.currentTime, 0.03, false);
+    } else if (this.initialized && this.ctx && this.ctx.state === 'running') {
+      this._silenceContinuousChannels(this.ctx.currentTime, 0.03, true);
+      this.silenceSinceMs = typeof performance !== 'undefined' ? (performance.now() || 1) : 1;
     }
     return this.muted;
   }
 
+  /**
+   * Проигрывает одиночный синтезированный тон с линейной атакой и экспоненциальным затуханием.
+   */
   playTone(freq, duration, type = 'sine', volume = 0.14, slideTo = null, delay = 0) {
     if (this.muted) return;
     this.init();
@@ -222,7 +226,6 @@ export class RetroAudioEngine {
 
     try {
       const safeDuration = Math.max(0.01, Number.isFinite(duration) ? duration : 0.1);
-      // Защита огибающей: время атаки не превышает четверти общей длительности звука
       const attack = Math.min(0.015, safeDuration * 0.25);
       const safeFreq = Math.max(20, Number.isFinite(freq) ? freq : 440);
       const safeVolume = Math.max(0.001, Number.isFinite(volume) ? volume : 0.14);
@@ -248,6 +251,17 @@ export class RetroAudioEngine {
       osc.start(startTime);
       osc.stop(startTime + safeDuration + 0.02);
     } catch (e) {}
+  }
+
+  /**
+   * Проигрывает компактную последовательность нот [freq, duration, type, volume, slideTo, delay].
+   */
+  _playSequence(notes) {
+    if (this.muted) return;
+    for (let i = 0; i < notes.length; i++) {
+      const n = notes[i];
+      this.playTone(n[0], n[1], n[2], n[3], n[4], n[5]);
+    }
   }
 
   playBackfire() {
@@ -285,17 +299,14 @@ export class RetroAudioEngine {
 
   playOncomingHorn(carType = 'sedan') {
     if (this.muted) return;
-    this.init();
-    if (!this.initialized || !this.ctx) return;
-
-    const baseFreq = carType === 'van' ? 275 : (carType === 'sport' ? 395 : 340);
-    const secondFreq = baseFreq * 1.25;
-
-    this.playTone(baseFreq, 0.11, 'sawtooth', 0.065, baseFreq * 0.94, 0.00);
-    this.playTone(secondFreq, 0.11, 'triangle', 0.065, secondFreq * 0.94, 0.00);
-
-    this.playTone(baseFreq * 0.96, 0.24, 'sawtooth', 0.085, baseFreq * 0.84, 0.14);
-    this.playTone(secondFreq * 0.96, 0.24, 'triangle', 0.085, secondFreq * 0.84, 0.14);
+    const f1 = carType === 'van' ? 275 : (carType === 'sport' ? 395 : 340);
+    const f2 = f1 * 1.25;
+    this._playSequence([
+      [f1,        0.11, 'sawtooth', 0.065, f1 * 0.94, 0.00],
+      [f2,        0.11, 'triangle', 0.065, f2 * 0.94, 0.00],
+      [f1 * 0.96, 0.24, 'sawtooth', 0.085, f1 * 0.84, 0.14],
+      [f2 * 0.96, 0.24, 'triangle', 0.085, f2 * 0.84, 0.14]
+    ]);
   }
 
   playCrash(intensity = 1) {
@@ -310,50 +321,59 @@ export class RetroAudioEngine {
   }
 
   playCheckpoint() {
-    this.playTone(523.25, 0.12, 'triangle', 0.16, null, 0.00);
-    this.playTone(659.25, 0.12, 'triangle', 0.16, null, 0.09);
-    this.playTone(783.99, 0.14, 'triangle', 0.18, null, 0.18);
-    this.playTone(1046.5, 0.28, 'triangle', 0.20, null, 0.27);
+    this._playSequence([
+      [523.25, 0.12, 'triangle', 0.16, null, 0.00],
+      [659.25, 0.12, 'triangle', 0.16, null, 0.09],
+      [783.99, 0.14, 'triangle', 0.18, null, 0.18],
+      [1046.5, 0.28, 'triangle', 0.20, null, 0.27]
+    ]);
   }
 
   playVictory() {
-    this.playTone(523.25, 0.12, 'square', 0.15, null, 0.00);
-    this.playTone(659.25, 0.12, 'square', 0.15, null, 0.10);
-    this.playTone(783.99, 0.12, 'square', 0.16, null, 0.20);
-    this.playTone(1046.5, 0.22, 'square', 0.18, null, 0.30);
-    this.playTone(783.99, 0.12, 'square', 0.15, null, 0.52);
-    this.playTone(1046.5, 0.42, 'square', 0.20, null, 0.65);
+    this._playSequence([
+      [523.25, 0.12, 'square', 0.15, null, 0.00],
+      [659.25, 0.12, 'square', 0.15, null, 0.10],
+      [783.99, 0.12, 'square', 0.16, null, 0.20],
+      [1046.5, 0.22, 'square', 0.18, null, 0.30],
+      [783.99, 0.12, 'square', 0.15, null, 0.52],
+      [1046.5, 0.42, 'square', 0.20, null, 0.65]
+    ]);
   }
 
   playStartBeep() {
-    this.playTone(440, 0.11, 'square', 0.12, null, 0.00);
-    this.playTone(587.33, 0.11, 'square', 0.12, null, 0.09);
-    this.playTone(880, 0.22, 'square', 0.15, null, 0.18);
+    this._playSequence([
+      [440,    0.11, 'square', 0.12, null, 0.00],
+      [587.33, 0.11, 'square', 0.12, null, 0.09],
+      [880,    0.22, 'square', 0.15, null, 0.18]
+    ]);
   }
 
   playOverheat() {
-    this.playTone(660, 0.16, 'sawtooth', 0.16, 280, 0.0);
+    this.playTone(660, 0.16, 'sawtooth', 0.16, 280, 0.00);
     this.playTone(520, 0.22, 'sawtooth', 0.16, 190, 0.14);
   }
 
+  /**
+   * Покадровое обновление непрерывных каналов без накопления событий AudioParam в спящем состоянии.
+   */
   update(speedRatio, isBraking, isOffRoad, isPlaying, revOnly = false, damageRatio = 0, isMisfiring = false) {
     if (!this.initialized || !this.ctx) return;
-    const now = this.ctx.currentTime;
 
     if (this.muted || !isPlaying) {
-      this._silenceContinuousChannels(now, 0.05, true);
-      const wallMs = typeof performance !== 'undefined' ? performance.now() : 0;
+      // Не спамим setTargetAtTime в уже усыплённый AudioContext (исключает утечку очереди автоматизации)
+      if (this.ctx.state !== 'running') return;
+      const wallMs = typeof performance !== 'undefined' ? (performance.now() || 1) : 1;
       if (this.silenceSinceMs === 0) {
+        this._silenceContinuousChannels(this.ctx.currentTime, 0.05, true);
         this.silenceSinceMs = wallMs;
       } else if (wallMs - this.silenceSinceMs > 260) {
-        // Усыпляем аудио-поток после плавного затухания огибающей (0 щелчков и 0% нагрузки в простое)
         this._suspendIfRunning();
       }
       return;
     }
 
     this._resumeIfNeeded();
-
+    const now = this.ctx.currentTime;
     const safeSpeed = Number.isFinite(speedRatio) ? speedRatio : 0;
     const safeDamage = Number.isFinite(damageRatio) ? damageRatio : 0;
 
@@ -363,18 +383,26 @@ export class RetroAudioEngine {
       this.engineOsc.frequency.setTargetAtTime(baseFreq, now, 0.05);
       this.engineSubOsc.frequency.setTargetAtTime(baseFreq * 0.5, now, 0.05);
       this.engineFilter.frequency.setTargetAtTime(240 + revClamped * 360, now, 0.05);
-      // Сбрасываем резонанс фильтра, чтобы после заезда на разбитой машине прогазовка звучала чисто
       this.engineFilter.Q.setTargetAtTime(1.0, now, 0.05);
       this.engineGain.gain.setTargetAtTime(0.045 + revClamped * 0.04, now, 0.05);
-      if (this.damageRattleGain) this.damageRattleGain.gain.setTargetAtTime(0, now, 0.05);
-      this.brakeGain.gain.setTargetAtTime(0, now, 0.04);
-      this.noiseGain.gain.setTargetAtTime(0, now, 0.04);
+
+      if (this._rattleActive) {
+        this.damageRattleGain.gain.setTargetAtTime(0, now, 0.05);
+        this._rattleActive = false;
+      }
+      if (this._brakeActive) {
+        this.brakeGain.gain.setTargetAtTime(0, now, 0.04);
+        this._brakeActive = false;
+      }
+      if (this._noiseActive) {
+        this.noiseGain.gain.setTargetAtTime(0, now, 0.04);
+        this._noiseActive = false;
+      }
       return;
     }
 
     const absRatio = MathUtil.clamp(Math.abs(safeSpeed), 0, 1);
-    const gearCount = 5;
-    const scaled = absRatio * gearCount;
+    const scaled = absRatio * 5;
     const gearFraction = scaled - Math.floor(scaled);
     const rpm = absRatio >= 0.96 ? 0.92 : (0.28 + gearFraction * 0.68);
 
@@ -397,46 +425,46 @@ export class RetroAudioEngine {
     const filterFreq = Math.max(60, (220 + rpm * 340) * (1.0 - dmgSeverity * 0.26));
     this.engineFilter.frequency.setTargetAtTime(filterFreq, now, 0.04);
     this.engineFilter.Q.setTargetAtTime(1.0 + dmgSeverity * 2.8, now, 0.05);
+    this.engineGain.gain.setTargetAtTime((0.042 + absRatio * 0.052) * roughGainMult, now, 0.03);
 
-    const baseEngineVol = (0.042 + absRatio * 0.052) * roughGainMult;
-    this.engineGain.gain.setTargetAtTime(baseEngineVol, now, 0.03);
-
-    if (this.damageRattleGain && this.damageRattleOsc && this.damageKnockOsc && this.damageBandpass) {
-      if (dmgSeverity > 0.02) {
-        const rattlePulse = 0.65 + 0.35 * Math.sin(now * 58.0);
-        this.damageRattleOsc.frequency.setTargetAtTime(baseFreq * 0.51, now, 0.03);
-        this.damageKnockOsc.frequency.setTargetAtTime(baseFreq * 1.49, now, 0.03);
-        this.damageBandpass.frequency.setTargetAtTime(480 + rpm * 620, now, 0.04);
-        const targetRattleVol = dmgSeverity * (0.020 + absRatio * 0.034) * rattlePulse;
-        this.damageRattleGain.gain.setTargetAtTime(targetRattleVol, now, 0.03);
-      } else {
-        this.damageRattleGain.gain.setTargetAtTime(0, now, 0.05);
-      }
+    // Канал детонации и дребезга повреждённого двигателя
+    if (dmgSeverity > 0.02) {
+      const rattlePulse = 0.65 + 0.35 * Math.sin(now * 58.0);
+      this.damageRattleOsc.frequency.setTargetAtTime(baseFreq * 0.51, now, 0.03);
+      this.damageKnockOsc.frequency.setTargetAtTime(baseFreq * 1.49, now, 0.03);
+      this.damageBandpass.frequency.setTargetAtTime(480 + rpm * 620, now, 0.04);
+      this.damageRattleGain.gain.setTargetAtTime(dmgSeverity * (0.020 + absRatio * 0.034) * rattlePulse, now, 0.03);
+      this._rattleActive = true;
+    } else if (this._rattleActive) {
+      this.damageRattleGain.gain.setTargetAtTime(0, now, 0.05);
+      this._rattleActive = false;
     }
 
-    // Шум гравия на обочине с тактильным усилением при торможении на грунте
-    let targetNoise = 0;
-    let targetNoiseFreq = 460;
+    // Шум гравия при выезде на обочину
     if (isOffRoad && absRatio > 0.03) {
       const gravelBrakeBoost = isBraking && absRatio > 0.05 ? 1.28 : 1.0;
-      targetNoise = Math.min(0.082, 0.06 * Math.min(1, absRatio * 2.2) * gravelBrakeBoost);
-      if (isBraking && absRatio > 0.05) {
-        targetNoiseFreq = 520;
-      }
+      const targetNoise = Math.min(0.082, 0.06 * Math.min(1, absRatio * 2.2) * gravelBrakeBoost);
+      this.noiseFilter.frequency.setTargetAtTime(isBraking && absRatio > 0.05 ? 520 : 460, now, 0.05);
+      this.noiseGain.gain.setTargetAtTime(targetNoise, now, 0.05);
+      this._noiseActive = true;
+    } else if (this._noiseActive) {
+      this.noiseFilter.frequency.setTargetAtTime(460, now, 0.05);
+      this.noiseGain.gain.setTargetAtTime(0, now, 0.05);
+      this._noiseActive = false;
     }
-    this.noiseFilter.frequency.setTargetAtTime(targetNoiseFreq, now, 0.05);
-    this.noiseGain.gain.setTargetAtTime(targetNoise, now, 0.05);
 
-    let targetBrakeGain = 0;
+    // Визг шин при торможении на асфальте
     if (!isOffRoad && isBraking && absRatio > 0.05) {
-      const intensity = Math.min(1, absRatio * 1.35);
       const skidFreq = 320 + absRatio * 230;
       this.brakeOsc1.frequency.setTargetAtTime(skidFreq, now, 0.04);
       this.brakeOsc2.frequency.setTargetAtTime(skidFreq * 1.07, now, 0.04);
       this.brakeFilter.frequency.setTargetAtTime(680 + absRatio * 520, now, 0.04);
-      targetBrakeGain = 0.036 * intensity;
+      this.brakeGain.gain.setTargetAtTime(0.036 * Math.min(1, absRatio * 1.35), now, 0.04);
+      this._brakeActive = true;
+    } else if (this._brakeActive) {
+      this.brakeGain.gain.setTargetAtTime(0, now, 0.04);
+      this._brakeActive = false;
     }
-    this.brakeGain.gain.setTargetAtTime(targetBrakeGain, now, 0.04);
   }
 }
 

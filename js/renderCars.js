@@ -50,49 +50,52 @@ import {
 } from './renderCarBody.js';
 import { renderCarNearPanel } from './renderCarPanel.js';
 
-// Переиспользуемые буферы проекции, контекста сечений кузова и параметров вызова (0 аллокаций в кадре)
+// Кэши производных оттенков кузова по базовым цветам (0 вызовов shadeHex и 0 аллокаций строк в кадре)
+const primaryShadesCache = new Map();
+const secondaryShadeCache = new Map();
+
+function getPrimaryShades(hex) {
+  let entry = primaryShadesCache.get(hex);
+  if (!entry) {
+    entry = {
+      upper: MathUtil.shadeHex(hex, 0.88),
+      roof: MathUtil.shadeHex(hex, 1.18),
+      deck: MathUtil.shadeHex(hex, 1.04),
+      pillar: MathUtil.shadeHex(hex, 0.94)
+    };
+    primaryShadesCache.set(hex, entry);
+  }
+  return entry;
+}
+
+function getSecondaryShade(hex) {
+  let shade = secondaryShadeCache.get(hex);
+  if (shade === undefined) {
+    shade = MathUtil.shadeHex(hex, 0.88);
+    secondaryShadeCache.set(hex, shade);
+  }
+  return shade;
+}
+
+function fillCenteredQuad(ctx, sA, hwA, yA, sB, hwB, yB, color) {
+  fillQuad(ctx, sA.cx - hwA, yA, sA.cx + hwA, yA, sB.cx + hwB, yB, sB.cx - hwB, yB, color);
+}
+
+// Переиспользуемые мономорфные буферы проекции, сечений кузова и параметров рендера (0 аллокаций в кадре)
 const _nearSample = { camZ: 0, scale: 0, roadCenterX: 0, roadY: 0, clipY: LOGICAL_HEIGHT };
 const _farSample = { camZ: 0, scale: 0, roadCenterX: 0, roadY: 0, clipY: LOGICAL_HEIGHT };
 
 const _carCtx = {
-  nearFrac: 0,
-  visibleSpanFrac: 1,
-  nearScale: 1,
-  farScale: 1,
-  cxNear: 0,
-  cyNear: 0,
-  wNear: 0,
-  hNear: 0,
-  cxFar: 0,
-  cyFar: 0,
-  wFar: 0,
-  hFar: 0,
-  isVan: false,
-  bodyClearance: 0.22,
-  bumperTop: 0.35,
-  tCR: 0,
-  tRR: 0,
-  tRF: 0,
-  tCF: 0,
-  roofHalfFrac: 0.3,
-  innerGlassRoofFrac: 0.24,
-  tAxleNear: 0.22,
-  tAxleFar: 0.82,
-  dtWheel: 0.086,
-  wheelRFrac: 0.215,
-  tireInnerFrac: 0.32,
-  showRearPanel: true,
-  lateralDeltaX: 0,
-  hiddenFlankSign: -1,
-  visibleFlankSign: 1,
-  flankVisibility: 0,
-  visibleFlankSpanPx: 0,
-  showVisibleFlank: false,
-  flankLowerColor: '',
-  flankUpperColor: '',
-  roofColor: '',
-  deckColor: '',
-  pillarFrameColor: '',
+  nearFrac: 0, visibleSpanFrac: 1, nearScale: 1, farScale: 1,
+  cxNear: 0, cyNear: 0, wNear: 0, hNear: 0,
+  cxFar: 0, cyFar: 0, wFar: 0, hFar: 0,
+  isVan: false, bodyClearance: 0.22, bumperTop: 0.35,
+  tCR: 0, tRR: 0, tRF: 0, tCF: 0,
+  roofHalfFrac: 0.3, innerGlassRoofFrac: 0.24,
+  tAxleNear: 0.22, tAxleFar: 0.82, dtWheel: 0.086, wheelRFrac: 0.215, tireInnerFrac: 0.32,
+  showRearPanel: true, lateralDeltaX: 0, hiddenFlankSign: -1, visibleFlankSign: 1,
+  flankVisibility: 0, visibleFlankSpanPx: 0, showVisibleFlank: false,
+  flankLowerColor: '', flankUpperColor: '', roofColor: '', deckColor: '', pillarFrameColor: '',
   s0: createSectionSlot(),
   saNearAxle: createSectionSlot(),
   sCabinRear: createSectionSlot(),
@@ -103,75 +106,37 @@ const _carCtx = {
 };
 
 const _trafficCarOpts = {
-  isPlayer: false,
-  isParkedDetach: false,
-  isRival: false,
-  type: 'sport',
-  dir: 1,
-  w: 0.185,
-  h: 0.96,
-  lenZ: PLAYER_LEN_Z,
-  primary: '#00e5ff',
-  secondary: '#0077b6',
-  worldX: 0,
-  centerZ: 0,
-  camZ: 0,
-  distRatio: 0,
-  yaw: 0,
-  screenShiftX: 0,
-  verticalOffset: 0,
-  useFallback: false,
-  braking: false,
-  reversing: false,
-  damagedByPlayer: false,
-  highBeamFlashing: false,
-  turnSignal: 0,
-  signalElapsed: 0,
-  name: '',
-  num: '',
-  plate: '',
+  isPlayer: false, isParkedDetach: false, isRival: false,
+  type: 'sport', dir: 1, w: 0.185, h: 0.96, lenZ: PLAYER_LEN_Z,
+  primary: '#00e5ff', secondary: '#0077b6',
+  worldX: 0, centerZ: 0, camZ: 0, distRatio: 0, yaw: 0,
+  screenShiftX: 0, verticalOffset: 0, useFallback: false,
+  braking: false, reversing: false, damagedByPlayer: false, highBeamFlashing: false,
+  turnSignal: 0, signalElapsed: 0, name: '', num: '',
   isTotalWreck: false,
-  leftLightBroken: false,
-  rightLightBroken: false,
-  leftLightFlicker: false,
-  rightLightFlicker: false,
+  leftLightBroken: false, rightLightBroken: false, leftLightFlicker: false, rightLightFlicker: false,
   brokenStopSide: -1,
-  leftRevBroken: false,
-  rightRevBroken: false,
-  leftRevCracked: false,
-  rightRevCracked: false,
-  visualDamageLevel: 0,
-  leftDamageLevel: 0,
-  rightDamageLevel: 0,
-  rearDamageLevel: 0,
-  frontDamageLevel: 0,
-  spoilerDamageSide: 0,
-  spoilerStage: 0,
-  onAfterHood: null,
-  showExhaustFlame: false,
-  isSlipstreamingFlame: false,
-  showBackfireFlame: false
+  leftRevBroken: false, rightRevBroken: false, leftRevCracked: false, rightRevCracked: false,
+  visualDamageLevel: 0, leftDamageLevel: 0, rightDamageLevel: 0, rearDamageLevel: 0, frontDamageLevel: 0,
+  spoilerDamageSide: 0, spoilerStage: 0, onAfterHood: null,
+  showExhaustFlame: false, isSlipstreamingFlame: false, showBackfireFlame: false
 };
 
 const _playerCarOpts = { ..._trafficCarOpts, isPlayer: true };
 
-/**
- * Резервный расчёт экранной проекции дороги для автомобиля игрока на случай края буфера сегментов
- */
 function fillFallbackRoadSample(targetCamZ, out) {
   const safeZ = Math.max(MIN_CAR_CAM_Z, targetCamZ);
-  const effectiveCamX = (state.playerX - state.cameraLagX) * ROAD_WIDTH;
   const scale = state.activeCameraDepth / safeZ;
   out.camZ = safeZ;
   out.scale = scale;
-  out.roadCenterX = (state.logicalWidth * 0.5) + scale * (-effectiveCamX) * PROJ_HALF_WIDTH;
-  out.roadY = (LOGICAL_HEIGHT * 0.5) + state.cameraPitch - scale * (-CAMERA_HEIGHT) * (LOGICAL_HEIGHT * 0.5);
+  out.roadCenterX = (state.logicalWidth * 0.5) - scale * (state.playerX - state.cameraLagX) * ROAD_WIDTH * PROJ_HALF_WIDTH;
+  out.roadY = (LOGICAL_HEIGHT * 0.5) + state.cameraPitch + scale * CAMERA_HEIGHT * (LOGICAL_HEIGHT * 0.5);
   out.clipY = LOGICAL_HEIGHT;
   return out;
 }
 
 /**
- * Перспективная 3D-отрисовка автомобиля с единой геометрией кузова без микро-LOD ветвлений
+ * Перспективная 3D-отрисовка кузова автомобиля (трафик, соперники и машина игрока).
  */
 export function render3DCar(ctx, opts) {
   const LOGICAL_WIDTH = state.logicalWidth;
@@ -181,28 +146,22 @@ export function render3DCar(ctx, opts) {
   if (opts.camZ + halfLen <= MIN_CAR_CAM_Z) return;
 
   const profile = getActiveRenderProfile();
-  const isLowTier = profile.tier === 'low';
-  const isUltra = profile.tier === 'ultra';
+  const isLowTier = profile.tier === 'low', isUltra = profile.tier === 'ultra';
   const isActivePlayer = opts.isPlayer && !opts.isParkedDetach;
   const distRatio = opts.distRatio || 0;
-  const horizonFade = (!isActivePlayer && distRatio > 0.86)
-    ? MathUtil.clamp((1 - distRatio) / 0.14, 0, 1)
-    : 1;
+  const horizonFade = (!isActivePlayer && distRatio > 0.86) ? MathUtil.clamp((1 - distRatio) / 0.14, 0, 1) : 1;
   if (horizonFade <= 0.01) return;
 
   const effectiveNearOffset = Math.min(halfLen, Math.max(-halfLen, opts.camZ - MIN_CAR_CAM_Z));
-  const clippedRear = halfLen - effectiveNearOffset;
-  const nearFrac = clippedRear / lenZ;
+  const nearFrac = (halfLen - effectiveNearOffset) / lenZ;
   const visibleSpanFrac = Math.max(0.02, 1 - nearFrac);
 
-  const zNear = (((opts.centerZ - effectiveNearOffset) % trackLength) + trackLength) % trackLength;
-  const zFar = (((opts.centerZ + halfLen) % trackLength) + trackLength) % trackLength;
-
+  const zNear = MathUtil.wrap(opts.centerZ - effectiveNearOffset, trackLength);
+  const zFar = MathUtil.wrap(opts.centerZ + halfLen, trackLength);
   const near = sampleRoadAtZ(zNear, _nearSample) || (opts.useFallback ? fillFallbackRoadSample(opts.camZ - effectiveNearOffset, _nearSample) : null);
   const far = sampleRoadAtZ(zFar, _farSample) || (opts.useFallback ? fillFallbackRoadSample(opts.camZ + halfLen, _farSample) : null);
   if (!near || !far || near.scale <= 0 || far.scale <= 0) return;
 
-  // Пропускаем вызовы Math.cos / Math.tan для прямолинейно движущегося потока (yaw ≈ 0)
   const carYaw = opts.yaw || 0;
   const hasYaw = Math.abs(carYaw) > 1e-4;
   const yawCos = hasYaw ? Math.cos(carYaw) : 1;
@@ -212,22 +171,17 @@ export function render3DCar(ctx, opts) {
 
   const baseWNear = opts.w * near.scale * ROAD_WIDTH * PROJ_HALF_WIDTH;
   const baseWFar = opts.w * far.scale * ROAD_WIDTH * PROJ_HALF_WIDTH;
+  const shiftX = opts.screenShiftX || 0, shiftY = opts.verticalOffset || 0;
 
-  const cxNear = near.roadCenterX + near.scale * nearWorldX * PROJ_HALF_WIDTH + (opts.screenShiftX || 0);
-  const cyNear = near.roadY + (opts.verticalOffset || 0);
-  const wNear = baseWNear * yawCos;
-  const hNear = baseWNear * 0.58 * opts.h;
+  const cxNear = near.roadCenterX + near.scale * nearWorldX * PROJ_HALF_WIDTH + shiftX;
+  const cyNear = near.roadY + shiftY;
+  const wNear = baseWNear * yawCos, hNear = baseWNear * 0.58 * opts.h;
 
-  const cxFar = far.roadCenterX + far.scale * farWorldX * PROJ_HALF_WIDTH + (opts.screenShiftX || 0);
-  const cyFar = far.roadY + (opts.verticalOffset || 0);
-  const wFar = baseWFar * yawCos;
-  const hFar = baseWFar * 0.58 * opts.h;
+  const cxFar = far.roadCenterX + far.scale * farWorldX * PROJ_HALF_WIDTH + shiftX;
+  const cyFar = far.roadY + shiftY;
+  const wFar = baseWFar * yawCos, hFar = baseWFar * 0.58 * opts.h;
 
-  if (
-    wNear < 2.2 ||
-    Math.max(cxNear + wNear, cxFar + wFar) < -48 ||
-    Math.min(cxNear - wNear, cxFar - wFar) > LOGICAL_WIDTH + 48
-  ) {
+  if (wNear < 2.2 || Math.max(cxNear + wNear, cxFar + wFar) < -48 || Math.min(cxNear - wNear, cxFar - wFar) > LOGICAL_WIDTH + 48) {
     return;
   }
 
@@ -239,66 +193,42 @@ export function render3DCar(ctx, opts) {
   const labelPadTop = (!opts.isPlayer && opts.isRival && !isSilhouetteLod && wNear > 26) ? 18 : 0;
   const approxTopY = Math.min(cyNear - hNear * 1.18, cyFar - hFar * 1.18) - labelPadTop;
   const approxBotY = Math.max(cyNear + hNear * 0.38, cyFar + hFar * 0.25);
-
   if (approxTopY > LOGICAL_HEIGHT + 48) return;
 
   const clipY = near.clipY;
   const hasClip = !isActivePlayer && clipY !== null && clipY !== undefined;
   if (hasClip && approxTopY >= clipY - 0.3) return;
 
+  const baseAlpha = ctx.globalAlpha;
   const needsClip = hasClip && approxBotY > clipY + 0.5;
   if (needsClip) beginHorizonClip(ctx, clipY);
+  if (horizonFade < 0.999) ctx.globalAlpha = baseAlpha * horizonFade;
 
-  const baseAlpha = ctx.globalAlpha;
-  if (horizonFade < 0.999) {
-    ctx.globalAlpha = baseAlpha * horizonFade;
-  }
-
-  // Заполняем общий контекст сечений автомобиля без создания объектов
   const C = _carCtx;
-  const type = opts.type || 'sport';
-  const isVan = type === 'van';
-  const profileBody = CAR_BODY_PROFILES[type] || CAR_BODY_PROFILES.coupe;
+  const type = opts.type || 'sport', isVan = type === 'van';
+  const pb = CAR_BODY_PROFILES[type] || CAR_BODY_PROFILES.coupe;
 
-  C.nearFrac = nearFrac;
-  C.visibleSpanFrac = visibleSpanFrac;
-  C.nearScale = near.scale;
-  C.farScale = far.scale;
-  C.cxNear = cxNear;
-  C.cyNear = cyNear;
-  C.wNear = wNear;
-  C.hNear = hNear;
-  C.cxFar = cxFar;
-  C.cyFar = cyFar;
-  C.wFar = wFar;
-  C.hFar = hFar;
+  C.nearFrac = nearFrac; C.visibleSpanFrac = visibleSpanFrac;
+  C.nearScale = near.scale; C.farScale = far.scale;
+  C.cxNear = cxNear; C.cyNear = cyNear; C.wNear = wNear; C.hNear = hNear;
+  C.cxFar = cxFar; C.cyFar = cyFar; C.wFar = wFar; C.hFar = hFar;
   C.isVan = isVan;
   C.bodyClearance = isVan ? 0.20 : 0.22;
-  C.bumperTop = opts.dir === -1 ? (C.bodyClearance + 0.12) : (C.bodyClearance + 0.13);
+  C.bumperTop = C.bodyClearance + (opts.dir === -1 ? 0.12 : 0.13);
 
   if (opts.dir === -1) {
-    C.tCR = 1 - profileBody.tCF;
-    C.tRR = 1 - profileBody.tRF;
-    C.tRF = 1 - profileBody.tRR;
-    C.tCF = 1 - profileBody.tCR;
-    C.tAxleNear = 1 - profileBody.tAxleFar;
-    C.tAxleFar = 1 - profileBody.tAxleNear;
+    C.tCR = 1 - pb.tCF; C.tRR = 1 - pb.tRF; C.tRF = 1 - pb.tRR; C.tCF = 1 - pb.tCR;
+    C.tAxleNear = 1 - pb.tAxleFar; C.tAxleFar = 1 - pb.tAxleNear;
   } else {
-    C.tCR = profileBody.tCR;
-    C.tRR = profileBody.tRR;
-    C.tRF = profileBody.tRF;
-    C.tCF = profileBody.tCF;
-    C.tAxleNear = profileBody.tAxleNear;
-    C.tAxleFar = profileBody.tAxleFar;
+    C.tCR = pb.tCR; C.tRR = pb.tRR; C.tRF = pb.tRF; C.tCF = pb.tCF;
+    C.tAxleNear = pb.tAxleNear; C.tAxleFar = pb.tAxleFar;
   }
 
-  C.roofHalfFrac = profileBody.roofHalfFrac;
-  C.innerGlassRoofFrac = profileBody.roofHalfFrac * 0.80;
-  C.dtWheel = profileBody.dtWheel;
-  C.wheelRFrac = profileBody.wheelRFrac;
-  const tireWidthFrac = (opts.isPlayer || opts.isRival)
-    ? 0.148
-    : (isVan ? 0.128 : (type === 'sport' ? 0.140 : 0.130));
+  C.roofHalfFrac = pb.roofHalfFrac;
+  C.innerGlassRoofFrac = pb.roofHalfFrac * 0.80;
+  C.dtWheel = pb.dtWheel;
+  C.wheelRFrac = pb.wheelRFrac;
+  const tireWidthFrac = (opts.isPlayer || opts.isRival) ? 0.148 : (isVan ? 0.128 : (type === 'sport' ? 0.140 : 0.130));
   C.tireInnerFrac = TIRE_OUTER_FRAC - tireWidthFrac;
   C.showRearPanel = nearFrac < 0.03;
 
@@ -308,11 +238,9 @@ export function render3DCar(ctx, opts) {
   evalCarSection(C, Math.max(C.tRR, nearFrac), C.sRoofRear);
   evalCarSection(C, Math.max(C.tRF, nearFrac), C.sRoofFront);
   evalCarSection(C, Math.max(C.tCF, nearFrac), C.sCabinFront);
-  if (isActivePlayer) {
-    evalCarSection(C, Math.max(C.tAxleNear, nearFrac), C.saNearAxle);
-  }
 
   if (isActivePlayer) {
+    evalCarSection(C, Math.max(C.tAxleNear, nearFrac), C.saNearAxle);
     const a = state.playerScreenAnchors;
     const cowlY = C.sCabinFront.cy - C.sCabinFront.h * BODY_SHOULDER;
     const noseY = C.s1.cy - C.s1.h * BODY_SHOULDER;
@@ -345,30 +273,18 @@ export function render3DCar(ctx, opts) {
   C.visibleFlankSpanPx = Math.max(leftFlankSpanPx, rightFlankSpanPx);
   C.showVisibleFlank = C.visibleFlankSpanPx > 0.35;
 
-  C.flankLowerColor = MathUtil.shadeHex(opts.secondary, 0.88);
-  C.flankUpperColor = MathUtil.shadeHex(opts.primary, 0.88);
-  C.roofColor = MathUtil.shadeHex(opts.primary, 1.18);
-  C.deckColor = MathUtil.shadeHex(opts.primary, 1.04);
-  C.pillarFrameColor = MathUtil.shadeHex(opts.primary, 0.94);
+  const pShades = getPrimaryShades(opts.primary);
+  C.flankLowerColor = getSecondaryShade(opts.secondary);
+  C.flankUpperColor = pShades.upper;
+  C.roofColor = pShades.roof;
+  C.deckColor = pShades.deck;
+  C.pillarFrameColor = pShades.pillar;
 
-  // 0. Отражения задних фонарей и огней заднего хода игрока на мокром асфальте (под кузовом)
-  if (
-    isActivePlayer &&
-    isWetRoadActive() &&
-    !opts.isTotalWreck &&
-    C.showRearPanel &&
-    Math.abs(state.playerX) <= OFF_ROAD_THRESHOLD_X
-  ) {
-    const reflY = C.s0.cy - 2;
-    const lampSpan = C.s0.w * 0.32;
-    const streakW = Math.max(14, C.s0.w * 0.28);
-    const leftLit = !opts.leftLightBroken && !opts.leftLightFlicker;
-    const rightLit = !opts.rightLightBroken && !opts.rightLightFlicker;
-    const streakH = opts.braking ? 38 : 24;
-    const redAlpha = opts.braking ? 0.34 : 0.16;
-
-    if (leftLit) queueWetStreak(WET_STREAK_TYPE.RED, C.s0.cx - lampSpan, reflY, streakW, streakH, redAlpha);
-    if (rightLit) queueWetStreak(WET_STREAK_TYPE.RED, C.s0.cx + lampSpan, reflY, streakW, streakH, redAlpha);
+  if (isActivePlayer && isWetRoadActive() && !opts.isTotalWreck && C.showRearPanel && Math.abs(state.playerX) <= OFF_ROAD_THRESHOLD_X) {
+    const reflY = C.s0.cy - 2, lampSpan = C.s0.w * 0.32, streakW = Math.max(14, C.s0.w * 0.28);
+    const streakH = opts.braking ? 38 : 24, redAlpha = opts.braking ? 0.34 : 0.16;
+    if (!opts.leftLightBroken && !opts.leftLightFlicker) queueWetStreak(WET_STREAK_TYPE.RED, C.s0.cx - lampSpan, reflY, streakW, streakH, redAlpha);
+    if (!opts.rightLightBroken && !opts.rightLightFlicker) queueWetStreak(WET_STREAK_TYPE.RED, C.s0.cx + lampSpan, reflY, streakW, streakH, redAlpha);
     if (opts.reversing) {
       if (!opts.leftRevBroken) queueWetStreak(WET_STREAK_TYPE.WHITE, C.s0.cx - C.s0.w * 0.18, reflY, streakW * 0.72, 34, 0.30);
       if (!opts.rightRevBroken) queueWetStreak(WET_STREAK_TYPE.WHITE, C.s0.cx + C.s0.w * 0.18, reflY, streakW * 0.72, 34, 0.30);
@@ -376,13 +292,10 @@ export function render3DCar(ctx, opts) {
     flushWetStreaks(ctx);
   }
 
-  // 1. Контактная тень под днищем
   renderCarShadow(ctx, C, isSilhouetteLod);
 
-  // 2. Протекторы колёс под днищем (на Medium пропускаем дальнюю ось, когда авто идёт строго по оси зрения)
   if (!isSilhouetteLod) {
-    const drawFarAxleTread = opts.isPlayer || isUltra || profile.tier === 'high' || (!isMidLod && !isLowTier && C.flankVisibility >= 0.06);
-    if (drawFarAxleTread) {
+    if (opts.isPlayer || isUltra || profile.tier === 'high' || (!isMidLod && !isLowTier && C.flankVisibility >= 0.06)) {
       renderWheelTread(ctx, C, C.hiddenFlankSign, C.tAxleFar);
       renderWheelTread(ctx, C, C.visibleFlankSign, C.tAxleFar);
     }
@@ -390,103 +303,44 @@ export function render3DCar(ctx, opts) {
     renderWheelTread(ctx, C, C.visibleFlankSign, C.tAxleNear);
   }
 
-  // 3. Передний капот (или дальний багажник встречки) с копотью моторного отсека
-  const sCF = C.sCabinFront;
-  const sRF = C.sRoofFront;
-  const sRR = C.sRoofRear;
-  const s1 = C.s1;
-  const hoodRearY = sCF.cy - sCF.h * BODY_SHOULDER;
-  const hoodFrontY = s1.cy - s1.h * BODY_SHOULDER;
+  const sCF = C.sCabinFront, sRF = C.sRoofFront, sRR = C.sRoofRear, s1 = C.s1;
+  const hoodRearY = sCF.cy - sCF.h * BODY_SHOULDER, hoodFrontY = s1.cy - s1.h * BODY_SHOULDER;
 
   if (!isSilhouetteLod || opts.dir === -1) {
-    fillQuad(
-      ctx,
-      sCF.cx - sCF.w * BODY_W_TOP, hoodRearY,
-      sCF.cx + sCF.w * BODY_W_TOP, hoodRearY,
-      s1.cx + s1.w * BODY_W_TOP, hoodFrontY,
-      s1.cx - s1.w * BODY_W_TOP, hoodFrontY,
-      C.deckColor
-    );
+    fillCenteredQuad(ctx, sCF, sCF.w * BODY_W_TOP, hoodRearY, s1, s1.w * BODY_W_TOP, hoodFrontY, C.deckColor);
   }
 
   if (opts.isPlayer && (opts.visualDamageLevel >= 2 || opts.frontDamageLevel >= 1) && C.wNear > 22) {
     const hoodGap = Math.max(1.2, s1.h * (0.022 + Math.min(3, opts.visualDamageLevel) * 0.008));
-    fillQuad(
-      ctx,
-      s1.cx - s1.w * 0.36, hoodFrontY,
-      s1.cx + s1.w * 0.36, hoodFrontY,
-      s1.cx + s1.w * 0.35, hoodFrontY + hoodGap,
-      s1.cx - s1.w * 0.35, hoodFrontY + hoodGap,
-      'rgba(10, 2, 16, 0.74)'
-    );
-
+    fillCenteredQuad(ctx, s1, s1.w * 0.36, hoodFrontY, s1, s1.w * 0.35, hoodFrontY + hoodGap, 'rgba(10, 2, 16, 0.74)');
     if (opts.visualDamageLevel >= 3) {
-      const sootFill = getMappedGradientFill(ctx, 'hoodSoot', hoodFrontY, hoodRearY, 'rgba(12, 8, 20, 0.42)');
-      fillQuad(
-        ctx,
-        sCF.cx - sCF.w * 0.28, hoodRearY,
-        sCF.cx + sCF.w * 0.28, hoodRearY,
-        s1.cx + s1.w * 0.30, hoodFrontY,
-        s1.cx - s1.w * 0.30, hoodFrontY,
-        sootFill
-      );
+      fillCenteredQuad(ctx, sCF, sCF.w * 0.28, hoodRearY, s1, s1.w * 0.30, hoodFrontY, getMappedGradientFill(ctx, 'hoodSoot', hoodFrontY, hoodRearY, 'rgba(12, 8, 20, 0.42)'));
     }
   }
 
-  // 4. Видимые нижние боковины и перспективные колёсные арки
   const minFlankDrawPx = isSilhouetteLod ? 1.2 : 0.35;
   if (leftFlankSpanPx > minFlankDrawPx) {
     renderLowerFlank(ctx, C, opts, -1, leftFlankSpanPx, isSilhouetteLod);
-    if (!isSilhouetteLod) {
-      renderSideWheelsAndArches(ctx, C, opts, -1, leftFlankSpanPx);
-    }
+    if (!isSilhouetteLod) renderSideWheelsAndArches(ctx, C, opts, -1, leftFlankSpanPx);
   }
   if (rightFlankSpanPx > minFlankDrawPx) {
     renderLowerFlank(ctx, C, opts, 1, rightFlankSpanPx, isSilhouetteLod);
-    if (!isSilhouetteLod) {
-      renderSideWheelsAndArches(ctx, C, opts, 1, rightFlankSpanPx);
-    }
+    if (!isSilhouetteLod) renderSideWheelsAndArches(ctx, C, opts, 1, rightFlankSpanPx);
   }
 
-  // 4б. Частицы дыма и искр из-под переднего капота (между плоскостью капота и кабиной)
-  if (opts.onAfterHood) {
-    opts.onAfterHood(ctx);
-  }
+  if (opts.onAfterHood) opts.onAfterHood(ctx);
 
-  // 5. Рамка лобового стекла / передние стойки и крыша
   if (!isSilhouetteLod && nearFrac < C.tCF) {
-    fillQuad(
-      ctx,
-      sRF.cx - sRF.w * C.roofHalfFrac, sRF.cy - sRF.h * ROOF_TOP,
-      sRF.cx + sRF.w * C.roofHalfFrac, sRF.cy - sRF.h * ROOF_TOP,
-      sCF.cx + sCF.w * BODY_W_TOP, hoodRearY,
-      sCF.cx - sCF.w * BODY_W_TOP, hoodRearY,
-      C.pillarFrameColor
-    );
+    fillCenteredQuad(ctx, sRF, sRF.w * C.roofHalfFrac, sRF.cy - sRF.h * ROOF_TOP, sCF, sCF.w * BODY_W_TOP, hoodRearY, C.pillarFrameColor);
     if (!isMidLod || opts.dir === -1) {
-      fillQuad(
-        ctx,
-        sRF.cx - sRF.w * C.innerGlassRoofFrac, sRF.cy - sRF.h * GLASS_TOP,
-        sRF.cx + sRF.w * C.innerGlassRoofFrac, sRF.cy - sRF.h * GLASS_TOP,
-        sCF.cx + sCF.w * 0.375, sCF.cy - sCF.h * GLASS_BOT,
-        sCF.cx - sCF.w * 0.375, sCF.cy - sCF.h * GLASS_BOT,
-        opts.dir === -1 ? '#1d3557' : '#48cae4'
-      );
+      fillCenteredQuad(ctx, sRF, sRF.w * C.innerGlassRoofFrac, sRF.cy - sRF.h * GLASS_TOP, sCF, sCF.w * 0.375, sCF.cy - sCF.h * GLASS_BOT, opts.dir === -1 ? '#1d3557' : '#48cae4');
     }
   }
 
   if (nearFrac < C.tRF) {
-    fillQuad(
-      ctx,
-      sRR.cx - sRR.w * C.roofHalfFrac, sRR.cy - sRR.h * ROOF_TOP,
-      sRR.cx + sRR.w * C.roofHalfFrac, sRR.cy - sRR.h * ROOF_TOP,
-      sRF.cx + sRF.w * C.roofHalfFrac, sRF.cy - sRF.h * ROOF_TOP,
-      sRF.cx - sRF.w * C.roofHalfFrac, sRF.cy - sRF.h * ROOF_TOP,
-      C.roofColor
-    );
+    fillCenteredQuad(ctx, sRR, sRR.w * C.roofHalfFrac, sRR.cy - sRR.h * ROOF_TOP, sRF, sRF.w * C.roofHalfFrac, sRF.cy - sRF.h * ROOF_TOP, C.roofColor);
   }
 
-  // 6. Видимые боковины кабины и боковые стёкла
   if (!isSilhouetteLod) {
     renderCabinFlankAndWindow(ctx, C, opts, C.hiddenFlankSign, false);
     renderCabinFlankAndWindow(ctx, C, opts, C.visibleFlankSign, false);
@@ -494,42 +348,24 @@ export function render3DCar(ctx, opts) {
     renderCabinFlankAndWindow(ctx, C, opts, C.visibleFlankSign, true);
   }
 
-  // 7–8. Ближнее стекло и ближняя палуба
   renderNearGlassAndDeck(ctx, C, opts, isSilhouetteLod);
+  if (isActivePlayer && profile.enableBodyLightSweep) renderPlayerBodyLightSweep(ctx, C, opts);
+  if (C.showRearPanel) renderCarNearPanel(ctx, C, opts, isSilhouetteLod);
 
-  // 8б. Живой мягкий бегущий свет по кузову автомобиля игрока при пролёте под фонарями и арками
-  if (isActivePlayer && profile.enableBodyLightSweep) {
-    renderPlayerBodyLightSweep(ctx, C, opts);
-  }
-
-  // 9. Ближняя торцевая панель (корма / передок, оптика, мип-номера, антикрыло, ореолы)
-  if (C.showRearPanel) {
-    renderCarNearPanel(ctx, C, opts, isSilhouetteLod);
-  }
-
-  ctx.globalAlpha = baseAlpha;
   if (needsClip) ctx.restore();
+  ctx.globalAlpha = baseAlpha;
 }
 
 /**
- * Обёртка отрисовки автомобиля гражданского трафика или ИИ-соперника с ранним отсечением по активной дальности
+ * Отрисовка автомобиля гражданского потока или ИИ-соперника с отсечкой по активной дальности.
  */
 export function renderTrafficCar(ctx, car, precomputedCamZ = null) {
-  const carCamZ = precomputedCamZ !== null
-    ? precomputedCamZ
-    : getShortestTrackDz(state.position, car.z, state.trackLength);
+  const carCamZ = precomputedCamZ !== null ? precomputedCamZ : getShortestTrackDz(state.position, car.z, state.trackLength);
   const lenZ = car.lenZ || Math.round(SEGMENT_LENGTH * 1.3);
   if (carCamZ + lenZ * 0.5 <= MIN_CAR_CAM_Z) return;
 
-  const activeDrawDist = getActiveRenderProfile().drawDistance || DRAW_DISTANCE;
-  const distRatio = carCamZ / (activeDrawDist * SEGMENT_LENGTH);
+  const distRatio = carCamZ / ((getActiveRenderProfile().drawDistance || DRAW_DISTANCE) * SEGMENT_LENGTH);
   if (distRatio >= 1.0) return;
-
-  const isHighBeamFlashing =
-    car.dir === -1 &&
-    car.highBeamFlashTimer > 0 &&
-    !car.damagedByPlayer &&
-    Math.floor(state.animClockMs / 95) % 2 === 0;
 
   const o = _trafficCarOpts;
   o.isRival = Boolean(car.isRival);
@@ -547,106 +383,65 @@ export function renderTrafficCar(ctx, car, precomputedCamZ = null) {
   o.yaw = car.yaw || 0;
   o.braking = Boolean(car.braking || car.speed < 25);
   o.damagedByPlayer = Boolean(car.damagedByPlayer);
-  o.highBeamFlashing = isHighBeamFlashing;
+  o.highBeamFlashing = car.dir === -1 && car.highBeamFlashTimer > 0 && !car.damagedByPlayer && (Math.floor(state.animClockMs / 95) % 2 === 0);
   o.turnSignal = car.turnSignal || 0;
   o.signalElapsed = car.signalElapsed || 0;
   o.name = car.name || '';
   o.num = car.num || '';
-  o.plate = car.plate || '';
   o.onAfterHood = null;
 
   render3DCar(ctx, o);
 }
 
+function isRevLampBroken(hasDamage, isTotalWreck, ownDmg, otherDmg) {
+  return isTotalWreck || (hasDamage && (
+    state.visualDamage >= 4 ||
+    state.rearDamage >= 3 ||
+    (state.rearDamage >= 2 && ownDmg >= otherDmg) ||
+    (state.visualDamage >= 3 && ownDmg >= 2)
+  ));
+}
+
 /**
- * Обёртка отрисовки автомобиля игрока (активного на трассе или остановленного при завершении заезда)
+ * Отрисовка автомобиля игрока (активного на трассе или остановленного при завершении заезда).
  */
 export function renderPlayerCar(ctx, parkedCamZ = null, onAfterHood = null) {
   const isParkedDetach = parkedCamZ !== null;
   const isTitleDemo = state.gameState === STATE.TITLE;
-  const absSpeedRatio = Math.abs(state.speed) / MAX_SPEED;
-  const isOffRoad = Math.abs(state.playerX) > OFF_ROAD_THRESHOLD_X;
-  const activeVisualDamage = state.gameMode !== 'circuit' ? state.visualDamage : 0;
+  const absSpeed = Math.abs(state.speed);
+  const absSpeedRatio = absSpeed / MAX_SPEED;
+  const hasDamageSystem = state.gameMode !== 'circuit';
+  const activeVisualDamage = hasDamageSystem ? state.visualDamage : 0;
+  const canAnimate = !isParkedDetach && !state.isPaused;
 
-  const baseBounce = (!isParkedDetach && !state.isPaused && (Math.abs(state.speed) > 15 || isTitleDemo))
+  const baseBounce = canAnimate && (absSpeed > 15 || isTitleDemo)
     ? Math.sin(state.animClockMs * 0.045) * (0.5 + (isTitleDemo ? 0.26 : absSpeedRatio) * 1.4)
     : 0;
-  const offRoadBounce = (!isParkedDetach && !state.isPaused && isOffRoad && Math.abs(state.speed) > 15)
+  const offRoadBounce = canAnimate && Math.abs(state.playerX) > OFF_ROAD_THRESHOLD_X && absSpeed > 15
     ? Math.sin(state.animClockMs * 0.16) * 2.0 * Math.min(1, absSpeedRatio * 2.5)
     : 0;
-  const damageWobble = (!isParkedDetach && !state.isPaused && activeVisualDamage >= 3 && Math.abs(state.speed) > 25)
+  const damageWobble = canAnimate && activeVisualDamage >= 3 && absSpeed > 25
     ? Math.sin(state.animClockMs * 0.11) * (0.55 + (activeVisualDamage - 2) * 0.45) * Math.min(1, absSpeedRatio * 1.8)
     : 0;
-  const crashShakeX = (!isParkedDetach && !state.isPaused && state.impactShake > 0)
-    ? Math.sin(state.animClockMs * 0.19) * 6.5 * state.impactShake
-    : 0;
-  const crashShakeY = (!isParkedDetach && !state.isPaused && state.impactShake > 0)
-    ? Math.cos(state.animClockMs * 0.23) * 4.5 * state.impactShake
-    : 0;
+  const shakeActive = canAnimate && state.impactShake > 0;
 
-  const playerYaw = isParkedDetach
-    ? state.stoppedPlayerYaw
-    : MathUtil.clamp(state.steerVisual * 0.22 + state.playerVX * 0.14, -0.34, 0.34);
-  const isTotalWreck = state.gameMode !== 'circuit' && state.visualDamage >= MAX_HARDCORE_COLLISIONS;
-  const hasDamageSystem = state.gameMode !== 'circuit';
+  const isTotalWreck = hasDamageSystem && state.visualDamage >= MAX_HARDCORE_COLLISIONS;
   const flickerPhase = Math.floor(state.animClockMs / 95);
   const input = state.input;
 
-  const isReversing =
-    !isParkedDetach &&
-    !isTotalWreck &&
-    state.gameState === STATE.PLAYING &&
-    state.raceCountdownTimer <= 0 &&
+  const isReversing = !isParkedDetach && !isTotalWreck && state.gameState === STATE.PLAYING && state.raceCountdownTimer <= 0 &&
     (state.speed < -2 || (input.down && !input.up && state.speed <= 2));
   const isBraking = isParkedDetach
     ? true
-    : (!isTitleDemo && !isReversing && ((input.down && state.speed > 2) || (input.up && input.down) || (!input.up && Math.abs(state.speed) < 15)));
+    : (!isTitleDemo && !isReversing && ((input.down && state.speed > 2) || (input.up && input.down) || (!input.up && absSpeed < 15)));
+
   const leftLightBroken = isTotalWreck || (hasDamageSystem && (state.leftDamage >= 3 || state.visualDamage >= 4));
   const rightLightBroken = isTotalWreck || (hasDamageSystem && (state.rightDamage >= 3 || state.visualDamage >= 4));
-  const leftLightFlicker = !leftLightBroken && hasDamageSystem && state.leftDamage >= 2 && (flickerPhase % 3 === 0);
-  const rightLightFlicker = !rightLightBroken && hasDamageSystem && state.rightDamage >= 2 && (flickerPhase % 4 === 1);
+  const leftRevBroken = isRevLampBroken(hasDamageSystem, isTotalWreck, state.leftDamage, state.rightDamage);
+  const rightRevBroken = isRevLampBroken(hasDamageSystem, isTotalWreck, state.rightDamage, state.leftDamage);
 
-  const brokenStopSide = state.spoilerDamageSide !== 0
-    ? -state.spoilerDamageSide
-    : (state.leftDamage <= state.rightDamage ? -1 : 1);
-
-  const leftRevBroken =
-    isTotalWreck ||
-    (hasDamageSystem && (
-      state.visualDamage >= 4 ||
-      state.rearDamage >= 3 ||
-      (state.rearDamage >= 2 && state.leftDamage >= state.rightDamage) ||
-      (state.visualDamage >= 3 && state.leftDamage >= 2)
-    ));
-  const rightRevBroken =
-    isTotalWreck ||
-    (hasDamageSystem && (
-      state.visualDamage >= 4 ||
-      state.rearDamage >= 3 ||
-      (state.rearDamage >= 2 && state.rightDamage >= state.leftDamage) ||
-      (state.visualDamage >= 3 && state.rightDamage >= 2)
-    ));
-  const leftRevCracked =
-    !leftRevBroken &&
-    hasDamageSystem &&
-    (state.rearDamage >= 1 || state.leftDamage >= 2 || state.visualDamage >= 2);
-  const rightRevCracked =
-    !rightRevBroken &&
-    hasDamageSystem &&
-    (state.rearDamage >= 1 || state.rightDamage >= 2 || state.visualDamage >= 2);
-
-  const showExhaustFlame = !isParkedDetach && !state.isPaused && !isTotalWreck && input.up && !input.down && state.speed / MAX_SPEED > 0.72 && !state.isOverheated && state.engineMisfireTimer <= 0;
-  const showBackfireFlame = !isParkedDetach && !state.isPaused && !isTotalWreck && activeVisualDamage >= 4 && state.engineMisfireTimer > 0 && input.up;
-  const fallbackSpoilerStage = isTotalWreck
-    ? 3
-    : (activeVisualDamage >= 4 ? 2 : (activeVisualDamage >= 2 ? 1 : 0));
-  const spoilerStage = (hasDamageSystem && activeVisualDamage > 0)
-    ? Math.max(state.spoilerStage || 0, fallbackSpoilerStage)
-    : 0;
-
-  const playerCenterZ = isParkedDetach
-    ? state.stoppedPlayerZ
-    : (state.position + PLAYER_Z + PLAYER_CENTER_OFFSET_Z);
+  const fallbackSpoilerStage = isTotalWreck ? 3 : (activeVisualDamage >= 4 ? 2 : (activeVisualDamage >= 2 ? 1 : 0));
+  const playerCenterZ = isParkedDetach ? state.stoppedPlayerZ : (state.position + PLAYER_Z + PLAYER_CENTER_OFFSET_Z);
 
   if (!isParkedDetach && getActiveRenderProfile().enableBodyLightSweep) {
     computePlayerBodyLightSweep(playerCenterZ);
@@ -665,33 +460,33 @@ export function renderPlayerCar(ctx, parkedCamZ = null, onAfterHood = null) {
   o.centerZ = playerCenterZ;
   o.camZ = isParkedDetach ? parkedCamZ : (PLAYER_Z + PLAYER_CENTER_OFFSET_Z);
   o.distRatio = 0;
-  o.yaw = playerYaw;
-  o.screenShiftX = crashShakeX;
-  o.verticalOffset = baseBounce + offRoadBounce + damageWobble + crashShakeY;
+  o.yaw = isParkedDetach ? state.stoppedPlayerYaw : MathUtil.clamp(state.steerVisual * 0.22 + state.playerVX * 0.14, -0.34, 0.34);
+  o.screenShiftX = shakeActive ? Math.sin(state.animClockMs * 0.19) * 6.5 * state.impactShake : 0;
+  o.verticalOffset = baseBounce + offRoadBounce + damageWobble + (shakeActive ? Math.cos(state.animClockMs * 0.23) * 4.5 * state.impactShake : 0);
   o.useFallback = !isParkedDetach;
   o.braking = isBraking;
   o.reversing = isReversing;
   o.isTotalWreck = isTotalWreck;
   o.leftLightBroken = leftLightBroken;
   o.rightLightBroken = rightLightBroken;
-  o.leftLightFlicker = leftLightFlicker;
-  o.rightLightFlicker = rightLightFlicker;
-  o.brokenStopSide = brokenStopSide;
+  o.leftLightFlicker = !leftLightBroken && hasDamageSystem && state.leftDamage >= 2 && (flickerPhase % 3 === 0);
+  o.rightLightFlicker = !rightLightBroken && hasDamageSystem && state.rightDamage >= 2 && (flickerPhase % 4 === 1);
+  o.brokenStopSide = state.spoilerDamageSide !== 0 ? -state.spoilerDamageSide : (state.leftDamage <= state.rightDamage ? -1 : 1);
   o.leftRevBroken = leftRevBroken;
   o.rightRevBroken = rightRevBroken;
-  o.leftRevCracked = leftRevCracked;
-  o.rightRevCracked = rightRevCracked;
+  o.leftRevCracked = !leftRevBroken && hasDamageSystem && (state.rearDamage >= 1 || state.leftDamage >= 2 || state.visualDamage >= 2);
+  o.rightRevCracked = !rightRevBroken && hasDamageSystem && (state.rearDamage >= 1 || state.rightDamage >= 2 || state.visualDamage >= 2);
   o.visualDamageLevel = activeVisualDamage;
   o.leftDamageLevel = hasDamageSystem ? state.leftDamage : 0;
   o.rightDamageLevel = hasDamageSystem ? state.rightDamage : 0;
   o.rearDamageLevel = hasDamageSystem ? state.rearDamage : 0;
   o.frontDamageLevel = hasDamageSystem ? state.frontDamage : 0;
   o.spoilerDamageSide = hasDamageSystem ? state.spoilerDamageSide : 0;
-  o.spoilerStage = spoilerStage;
+  o.spoilerStage = (hasDamageSystem && activeVisualDamage > 0) ? Math.max(state.spoilerStage || 0, fallbackSpoilerStage) : 0;
   o.onAfterHood = onAfterHood;
-  o.showExhaustFlame = showExhaustFlame;
+  o.showExhaustFlame = canAnimate && !isTotalWreck && input.up && !input.down && state.speed / MAX_SPEED > 0.72 && !state.isOverheated && state.engineMisfireTimer <= 0;
   o.isSlipstreamingFlame = state.isSlipstreaming;
-  o.showBackfireFlame = showBackfireFlame;
+  o.showBackfireFlame = canAnimate && !isTotalWreck && activeVisualDamage >= 4 && state.engineMisfireTimer > 0 && input.up;
 
   render3DCar(ctx, o);
 }

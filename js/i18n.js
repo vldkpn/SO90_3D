@@ -1,7 +1,7 @@
 import { state } from './state.js';
 
 /**
- * Словарь локализации интерфейса, HUD, уведомлений и экрана итогов (RU / EN)
+ * Полный двуязычный словарь интерфейса, приборной панели, баннеров и экрана итогов (RU / EN).
  */
 const TRANSLATIONS = Object.freeze({
   ru: Object.freeze({
@@ -284,7 +284,7 @@ const TRANSLATIONS = Object.freeze({
     statLapRecordMax: 'Lap Record / Max',
     statMaxSpeed: 'Max Speed',
     unitKmLower: 'km',
-    unitKmhLower: 'км/ч' === 'km/h' ? 'km/h' : 'km/h',
+    unitKmhLower: 'km/h',
 
     recWinAndLap: '★ VICTORY & NEW LAP PACE RECORD! ★',
     recNewLap: '★ NEW LAP PACE RECORD! ★',
@@ -298,8 +298,8 @@ const TRANSLATIONS = Object.freeze({
 });
 
 /**
- * Предкомпилирует шаблоны с плейсхолдерами {token} в плоские массивы чередующихся литералов и ключей.
- * Полностью исключает вызов RegExp.replace() и создание замыканий при форматировании строк HUD в кадре.
+ * Предкомпилирует строковые шаблоны с параметрами {token} в плоские массивы чередующихся сегментов,
+ * полностью исключая регулярные выражения и замыкания при форматировании строк HUD в кадре.
  */
 function buildCompiledTemplates(dict) {
   const compiled = Object.create(null);
@@ -320,65 +320,50 @@ const COMPILED_TEMPLATES = Object.freeze({
   en: buildCompiledTemplates(TRANSLATIONS.en)
 });
 
-// Однократный кэш размеченных DOM-элементов (исключает повторные обходы дерева через querySelectorAll)
-let cachedTextItems = null;
-let cachedAriaItems = null;
-let cachedTitleItems = null;
+// Единый мономорфный кэш привязок DOM-узлов (1 проход querySelectorAll вместо 3)
+let cachedDomBindings = null;
 
 function ensureDomTranslationCache() {
-  if (cachedTextItems && cachedTextItems.length > 0) return;
+  if (cachedDomBindings && cachedDomBindings.length > 0) return;
   if (typeof document === 'undefined') return;
 
-  const textEls = document.querySelectorAll('[data-i18n]');
-  const ariaEls = document.querySelectorAll('[data-i18n-aria]');
-  const titleEls = document.querySelectorAll('[data-i18n-title]');
-
-  cachedTextItems = [];
-  for (let i = 0; i < textEls.length; i++) {
-    const el = textEls[i];
-    const key = el.dataset.i18n;
-    if (key) cachedTextItems.push({ el, key });
+  const nodes = document.querySelectorAll('[data-i18n], [data-i18n-aria], [data-i18n-title]');
+  const bindings = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    const ds = el.dataset;
+    if (ds.i18n) bindings.push({ el, key: ds.i18n, attr: null });
+    if (ds.i18nAria) bindings.push({ el, key: ds.i18nAria, attr: 'aria-label' });
+    if (ds.i18nTitle) bindings.push({ el, key: ds.i18nTitle, attr: 'title' });
   }
-
-  cachedAriaItems = [];
-  for (let i = 0; i < ariaEls.length; i++) {
-    const el = ariaEls[i];
-    const key = el.dataset.i18nAria;
-    if (key) cachedAriaItems.push({ el, key });
-  }
-
-  cachedTitleItems = [];
-  for (let i = 0; i < titleEls.length; i++) {
-    const el = titleEls[i];
-    const key = el.dataset.i18nTitle;
-    if (key) cachedTitleItems.push({ el, key });
-  }
+  cachedDomBindings = bindings;
 }
 
 /**
- * Возвращает активный код языка ('ru' | 'en')
+ * Возвращает код активного языка ('ru' | 'en').
  */
 export function getLang() {
   return state.settings.language === 'en' ? 'en' : 'ru';
 }
 
 /**
- * Возвращает локаль форматирования чисел для toLocaleString
+ * Возвращает идентификатор локали для форматирования чисел на экране итогов.
  */
 export function getNumberLocale() {
   return getLang() === 'en' ? 'en-US' : 'ru-RU';
 }
 
 /**
- * Быстрое получение переведённой строки по ключу с подстановкой параметров {key} без RegExp в рантайме
+ * Возвращает локализованную строку по ключу с быстрой подстановкой параметров {token}.
  */
 export function t(key, params = null) {
   const lang = getLang();
   const dict = TRANSLATIONS[lang] || TRANSLATIONS.ru;
-  const template = dict[key] !== undefined ? dict[key] : (TRANSLATIONS.ru[key] || key);
+  const hasKey = dict[key] !== undefined;
+  const template = hasKey ? dict[key] : (TRANSLATIONS.ru[key] || key);
   if (!params) return template;
 
-  const partsMap = dict[key] !== undefined ? COMPILED_TEMPLATES[lang] : COMPILED_TEMPLATES.ru;
+  const partsMap = hasKey ? COMPILED_TEMPLATES[lang] : COMPILED_TEMPLATES.ru;
   const parts = partsMap ? partsMap[key] : null;
   if (!parts) return template;
 
@@ -391,7 +376,7 @@ export function t(key, params = null) {
 }
 
 /**
- * Локализованное склонение количества кругов («3 круга» / «3 laps»)
+ * Склоняет количество кругов в соответствии с правилами активного языка («3 круга» / «3 laps»).
  */
 export function formatLapsCount(count) {
   if (getLang() === 'en') {
@@ -406,7 +391,7 @@ export function formatLapsCount(count) {
 }
 
 /**
- * Локализованное обозначение занятого места («1-Е МЕСТО» / «1ST PLACE»)
+ * Форматирует занятое место в гонке («1-Е МЕСТО» / «1ST PLACE»).
  */
 export function formatPlaceText(rank) {
   if (getLang() === 'en') {
@@ -424,7 +409,7 @@ export function formatPlaceText(rank) {
 }
 
 /**
- * Применяет переводы ко всем закэшированным узлам DOM, мутируя только реально изменившиеся строки
+ * Обновляет текст и доступные атрибуты всех закэшированных DOM-узлов, мутируя только изменившиеся значения.
  */
 export function applyDomTranslations() {
   if (typeof document === 'undefined') return;
@@ -441,33 +426,14 @@ export function applyDomTranslations() {
     document.title = nextTitle;
   }
 
-  if (cachedTextItems) {
-    for (let i = 0; i < cachedTextItems.length; i++) {
-      const item = cachedTextItems[i];
-      const val = t(item.key);
-      if (item.el.textContent !== val) {
-        item.el.textContent = val;
-      }
-    }
-  }
-
-  if (cachedAriaItems) {
-    for (let i = 0; i < cachedAriaItems.length; i++) {
-      const item = cachedAriaItems[i];
-      const val = t(item.key);
-      if (item.el.getAttribute('aria-label') !== val) {
-        item.el.setAttribute('aria-label', val);
-      }
-    }
-  }
-
-  if (cachedTitleItems) {
-    for (let i = 0; i < cachedTitleItems.length; i++) {
-      const item = cachedTitleItems[i];
-      const val = t(item.key);
-      if (item.el.getAttribute('title') !== val) {
-        item.el.setAttribute('title', val);
-      }
+  if (!cachedDomBindings) return;
+  for (let i = 0; i < cachedDomBindings.length; i++) {
+    const { el, key, attr } = cachedDomBindings[i];
+    const val = t(key);
+    if (attr === null) {
+      if (el.textContent !== val) el.textContent = val;
+    } else if (el.getAttribute(attr) !== val) {
+      el.setAttribute(attr, val);
     }
   }
 }

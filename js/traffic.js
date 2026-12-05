@@ -33,7 +33,7 @@ import {
 import { recordSkidMarks } from './track.js';
 import { t } from './i18n.js';
 
-// Кэшированные конфигурации полос (без ежекадровых аллокаций)
+// Конфигурации полос для встречного и одностороннего режимов шоссе
 const LANES_ONCOMING = Object.freeze([
   Object.freeze({ laneX: -0.66, dir: -1 }),
   Object.freeze({ laneX: -0.23, dir: -1 }),
@@ -47,103 +47,66 @@ const LANES_ONEWAY = Object.freeze([
   Object.freeze({ laneX:  0.64, dir: 1 })
 ]);
 
-// Базовая минимальная дистанция чистого асфальта между бамперами (~0.75 корпуса) и динамический интервал по скорости
+// Динамические интервалы безопасности между бамперами в потоке
 const MIN_CLEAR_BUMPER_GAP_Z = SEGMENT_LENGTH * 0.95;
 const MAX_CLEAR_BUMPER_GAP_Z = SEGMENT_LENGTH * 3.15;
 const HEADWAY_TIME_SEC = 0.055;
 
-// Коэффициент экспоненциального затухания бокового импульса соперников (заменяет Math.pow в горячем цикле)
 const RIVAL_VX_DECAY_RATE = -Math.log(0.04);
 // Внутренний предел положения ИИ-соперника вдоль защитного отбойника в режиме «Легко»
-const RIVAL_GUARDRAIL_EDGE_NORM = 1.055;
+export const RIVAL_GUARDRAIL_EDGE_NORM = 1.055;
 
-// Постоянные кортежи параметров искр и переиспользуемые буферы (0 аллокаций в горячем цикле трафика)
 const RANGE_BOT_SPARK_SIZE = Object.freeze([2, 4]);
 const RANGE_BOT_SPARK_LIFE = Object.freeze([0.2, 0.4]);
 const _laneCounts = new Int32Array(8);
 const _laneCandidates = new Int32Array(8);
 const _movedForReindex = [];
 
-const PLATE_LETTERS = 'ABCDEFGHJKLMNPRSTUVWXYZ';
-
-function generateTrafficPlate() {
-  const letter = PLATE_LETTERS[Math.floor(Math.random() * PLATE_LETTERS.length)];
-  const digits = String(100 + Math.floor(Math.random() * 900));
-  return `${letter}${digits}`;
-}
-
 /**
- * O(1) удаление элемента из неупорядоченного массива методом swap-and-pop без выделения памяти в Array.splice()
+ * Удаляет автомобиль из неупорядоченного списка за O(1) методом swap-and-pop.
  */
 function removeCarFromList(list, car) {
   const idx = list.indexOf(car);
   if (idx !== -1) {
     const lastIdx = list.length - 1;
-    if (idx !== lastIdx) {
-      list[idx] = list[lastIdx];
-    }
+    if (idx !== lastIdx) list[idx] = list[lastIdx];
     list.pop();
   }
 }
 
 /**
- * Мономорфная фабрика сущности автомобиля (общий скрытый класс V8 для гражданского трафика и ИИ-соперников)
+ * Создаёт мономорфный экземпляр автомобиля с фиксированным порядком полей (единый скрытый класс V8
+ * для гражданского трафика и ИИ-соперников без 24 позиционных аргументов и без мёртвого поля plate).
  */
-function createCarEntity(
-  isRival,
-  name,
-  num,
-  plate,
-  type,
-  primary,
-  secondary,
-  w,
-  h,
-  lenZ,
-  worldX,
-  z,
-  progressZ,
-  dir,
-  speed,
-  baseSpeed,
-  laneIndex,
-  laneCooldown,
-  skill,
-  aiDecisionTimer,
-  lineBias,
-  mistakeCooldown,
-  bumpCooldown,
-  segment
-) {
+function createBaseCar(segment) {
   return {
-    isRival,
-    name,
-    num,
-    plate,
-    type,
-    primary,
-    secondary,
-    w,
-    h,
-    lenZ,
-    x: worldX,
-    targetX: worldX,
+    isRival: false,
+    name: '',
+    num: '',
+    type: 'sport',
+    primary: '#00e5ff',
+    secondary: '#0077b6',
+    w: 0.185,
+    h: 0.96,
+    lenZ: 260,
+    x: 0,
+    targetX: 0,
     latVel: 0,
     vx: 0,
     yaw: 0,
-    z,
-    progressZ,
-    dir,
-    speed,
-    baseSpeed,
+    z: 0,
+    progressZ: 0,
+    dir: 1,
+    speed: 0,
+    baseSpeed: 0,
     brakeForce: MAX_SPEED * 0.65,
     braking: false,
     brakeHoldTimer: 0,
     damagedByPlayer: false,
     hitCooldown: 0,
-    prevLaneIndex: laneIndex,
-    laneIndex,
-    laneCooldown,
+    prevLaneIndex: 0,
+    laneIndex: 0,
+    laneCooldown: 0,
     laneChangeTimer: 0,
     turnSignal: 0,
     signalPreDelay: 0,
@@ -151,19 +114,18 @@ function createCarEntity(
     signalElapsed: 0,
     highBeamFlashTimer: 0,
     hornCooldown: 0,
-    skill,
+    skill: 0,
     finished: false,
     finishTime: null,
     prevSkidSample: null,
-    aiDecisionTimer,
-    lineBias,
-    mistakeCooldown,
+    aiDecisionTimer: 0,
+    lineBias: 0,
+    mistakeCooldown: 0,
     mistakeTimer: 0,
     mistakeType: 'none',
     mistakeSeverity: 0,
-    bumpCooldown,
+    bumpCooldown: 0,
     segment,
-    // Предварительно объявленные служебные поля рендера и сортировки (исключают полиморфизм в V8)
     _frameCamZ: 0,
     _renderedFrame: -1,
     _pairOrder: 0
@@ -171,7 +133,7 @@ function createCarEntity(
 }
 
 /**
- * Ограничивает поперечную координату X соперника с учётом защитных отбойников в режиме «Легко»
+ * Ограничивает поперечное положение соперника с учётом защитных отбойников в режиме «Легко».
  */
 function clampRivalLateralX(rival, candidateX, maxAbsNorm) {
   let minX = -ROAD_WIDTH * maxAbsNorm;
@@ -190,26 +152,23 @@ export function getLaneConfigs() {
 
 function pickBalancedLane(lanes, requiredDir = 0) {
   const laneCount = lanes.length;
-  for (let i = 0; i < laneCount; i++) {
-    _laneCounts[i] = 0;
-  }
+  for (let i = 0; i < laneCount; i++) _laneCounts[i] = 0;
+
   for (let i = 0; i < state.cars.length; i++) {
     const idx = state.cars[i].laneIndex;
-    if (idx >= 0 && idx < laneCount) {
-      _laneCounts[idx]++;
-    }
+    if (idx >= 0 && idx < laneCount) _laneCounts[idx]++;
   }
+
   let minCount = Infinity;
   for (let i = 0; i < laneCount; i++) {
     if (requiredDir !== 0 && lanes[i].dir !== requiredDir) continue;
     if (_laneCounts[i] < minCount) minCount = _laneCounts[i];
   }
+
   let candLen = 0;
   for (let i = 0; i < laneCount; i++) {
     if (requiredDir !== 0 && lanes[i].dir !== requiredDir) continue;
-    if (_laneCounts[i] <= minCount + 1) {
-      _laneCandidates[candLen++] = i;
-    }
+    if (_laneCounts[i] <= minCount + 1) _laneCandidates[candLen++] = i;
   }
   return candLen > 0 ? _laneCandidates[Math.floor(Math.random() * candLen)] : 0;
 }
@@ -227,6 +186,9 @@ function abortLaneChange(car, lanes, cooldown) {
   car.laneCooldown = cooldown;
 }
 
+/**
+ * Пытается заспавнить одиночную машину гражданского потока с гарантией проходимого «коридора» для игрока.
+ */
 export function spawnSingleCar(targetZ, avoidPlayerZone = false, preferredLaneIdx = null, allowBehindCamera = false) {
   const segments = state.segments;
   const totalSegs = segments.length;
@@ -240,7 +202,7 @@ export function spawnSingleCar(targetZ, avoidPlayerZone = false, preferredLaneId
 
   const profile = getActiveRenderProfile();
   const activeDrawDist = profile.drawDistance || DRAW_DISTANCE;
-  const wrappedZ = ((targetZ % state.trackLength) + state.trackLength) % state.trackLength;
+  const wrappedZ = MathUtil.wrap(targetZ, state.trackLength);
 
   if (avoidPlayerZone) {
     const dzFromCam = getShortestTrackDz(state.position, wrappedZ, state.trackLength);
@@ -258,7 +220,6 @@ export function spawnSingleCar(targetZ, avoidPlayerZone = false, preferredLaneId
     if (lanes[i].dir === lane.dir) sameDirTotal++;
   }
 
-  // Битовая маска занятых попутных полос вместо new Set() (0 аллокаций при повторных попытках спавна)
   let sameDirOccupiedMask = 0;
   let sameDirOccupiedCount = 0;
   let checkIdx = seg.index - 12;
@@ -266,18 +227,16 @@ export function spawnSingleCar(targetZ, avoidPlayerZone = false, preferredLaneId
 
   for (let offset = -12; offset <= 12; offset++) {
     const neighborCars = segments[checkIdx].cars;
-    checkIdx++;
-    if (checkIdx >= totalSegs) checkIdx = 0;
-
+    if (++checkIdx >= totalSegs) checkIdx = 0;
     if (neighborCars.length === 0) continue;
 
     for (let i = 0; i < neighborCars.length; i++) {
       const other = neighborCars[i];
-      const sameLane =
+      if (
         other.laneIndex === laneIndex ||
         Math.abs((other.x / ROAD_WIDTH) - lane.laneX) < 0.28 ||
-        Math.abs((other.targetX / ROAD_WIDTH) - lane.laneX) < 0.28;
-      if (sameLane) {
+        Math.abs((other.targetX / ROAD_WIDTH) - lane.laneX) < 0.28
+      ) {
         return false;
       }
       if (Math.abs(offset) <= 5 && other.dir === lane.dir && other.laneIndex >= 0 && other.laneIndex < 16) {
@@ -300,42 +259,30 @@ export function spawnSingleCar(targetZ, avoidPlayerZone = false, preferredLaneId
   const baseSpeed = lane.dir === 1
     ? MAX_SPEED * (0.28 + Math.random() * (0.30 + progressionBoost)) * archetype.speedMult
     : MAX_SPEED * (0.32 + Math.random() * (0.24 + progressionBoost)) * oncomingTypeMult;
+  const worldX = lane.laneX * ROAD_WIDTH;
 
-  const car = createCarEntity(
-    false,
-    '',
-    '',
-    generateTrafficPlate(),
-    archetype.type,
-    archetype.primary,
-    archetype.secondary,
-    archetype.w,
-    archetype.h,
-    archetype.lenZ || Math.round(SEGMENT_LENGTH * 1.3),
-    lane.laneX * ROAD_WIDTH,
-    wrappedZ,
-    0,
-    lane.dir,
-    baseSpeed,
-    baseSpeed,
-    laneIndex,
-    0.4 + Math.random() * 0.9,
-    0,
-    0,
-    0,
-    0,
-    0,
-    seg
-  );
+  const car = createBaseCar(seg);
+  car.type = archetype.type;
+  car.primary = archetype.primary;
+  car.secondary = archetype.secondary;
+  car.w = archetype.w;
+  car.h = archetype.h;
+  car.lenZ = archetype.lenZ || Math.round(SEGMENT_LENGTH * 1.3);
+  car.x = worldX;
+  car.targetX = worldX;
+  car.z = wrappedZ;
+  car.dir = lane.dir;
+  car.speed = baseSpeed;
+  car.baseSpeed = baseSpeed;
+  car.prevLaneIndex = laneIndex;
+  car.laneIndex = laneIndex;
+  car.laneCooldown = 0.4 + Math.random() * 0.9;
 
   seg.cars.push(car);
   state.cars.push(car);
   return true;
 }
 
-/**
- * Удаляет машину по индексу за O(1) без сдвига элементов и без аллокации временного массива
- */
 function removeCarAt(index) {
   const cars = state.cars;
   const car = cars[index];
@@ -344,25 +291,19 @@ function removeCarAt(index) {
     car.segment = null;
   }
   const lastIdx = cars.length - 1;
-  if (index !== lastIdx) {
-    cars[index] = cars[lastIdx];
-  }
+  if (index !== lastIdx) cars[index] = cars[lastIdx];
   cars.pop();
 }
 
 /**
- * Очищает списки автомобилей на месте без создания сотен пустых массивов на сегментах
+ * Очищает машины на треке за O(активных машин) без обхода всех тысяч сегментов трассы.
  */
 function clearAllTrackCars() {
   for (let i = 0; i < state.cars.length; i++) {
-    const seg = state.cars[i].segment;
-    if (seg && seg.cars.length > 0) {
-      seg.cars.length = 0;
-    }
-  }
-  for (let i = 0; i < state.segments.length; i++) {
-    if (state.segments[i].cars.length > 0) {
-      state.segments[i].cars.length = 0;
+    const car = state.cars[i];
+    if (car.segment) {
+      car.segment.cars.length = 0;
+      car.segment = null;
     }
   }
   state.cars.length = 0;
@@ -391,12 +332,13 @@ export function resetTraffic(count) {
 }
 
 /**
- * Координаты слота на стартовой решётке (8 машин в 2 шахматных ряда: левый -0.38 и правый +0.38)
+ * Возвращает поперечную и продольную позицию слота на шахматной стартовой решётке (8 машин в 2 ряда).
  */
 export function getCircuitGridSlotPose(slotIndex) {
-  const gridCol = slotIndex % 2 === 0 ? -0.38 : 0.38;
-  const backFromStartLine = (1.8 + slotIndex * 1.55) * SEGMENT_LENGTH;
-  return { gridCol, backFromStartLine };
+  return {
+    gridCol: slotIndex % 2 === 0 ? -0.38 : 0.38,
+    backFromStartLine: (1.8 + slotIndex * 1.55) * SEGMENT_LENGTH
+  };
 }
 
 export function resetCircuitRivals(playerGridSlot = null) {
@@ -417,35 +359,32 @@ export function resetCircuitRivals(playerGridSlot = null) {
     const def = rivalDefs[i];
     const { gridCol, backFromStartLine } = getCircuitGridSlotPose(slotIndex);
     const startProgressZ = -backFromStartLine;
-    const wrappedZ = (((state.trackLength + startProgressZ) % state.trackLength) + state.trackLength) % state.trackLength;
+    const wrappedZ = MathUtil.wrap(state.trackLength + startProgressZ, state.trackLength);
     const seg = findSegment(wrappedZ);
+    const worldX = gridCol * ROAD_WIDTH;
 
-    const rival = createCarEntity(
-      true,
-      def.name,
-      def.num,
-      '',
-      'sport',
-      def.primary,
-      def.secondary,
-      def.w,
-      def.h,
-      def.lenZ || Math.round(SEGMENT_LENGTH * 1.325),
-      gridCol * ROAD_WIDTH,
-      wrappedZ,
-      startProgressZ,
-      1,
-      0,
-      MAX_SPEED * def.skill,
-      -1,
-      0,
-      def.skill,
-      Math.random() * 0.3,
-      (Math.random() - 0.5) * 0.24,
-      2.0 + Math.random() * 3.5,
-      1.0 + Math.random() * 2.0,
-      seg
-    );
+    const rival = createBaseCar(seg);
+    rival.isRival = true;
+    rival.name = def.name;
+    rival.num = def.num;
+    rival.type = 'sport';
+    rival.primary = def.primary;
+    rival.secondary = def.secondary;
+    rival.w = def.w;
+    rival.h = def.h;
+    rival.lenZ = def.lenZ || Math.round(SEGMENT_LENGTH * 1.325);
+    rival.x = worldX;
+    rival.targetX = worldX;
+    rival.z = wrappedZ;
+    rival.progressZ = startProgressZ;
+    rival.baseSpeed = MAX_SPEED * def.skill;
+    rival.prevLaneIndex = -1;
+    rival.laneIndex = -1;
+    rival.skill = def.skill;
+    rival.aiDecisionTimer = Math.random() * 0.3;
+    rival.lineBias = (Math.random() - 0.5) * 0.24;
+    rival.mistakeCooldown = 2.0 + Math.random() * 3.5;
+    rival.bumpCooldown = 1.0 + Math.random() * 2.0;
 
     if (seg) seg.cars.push(rival);
     state.cars.push(rival);
@@ -454,9 +393,7 @@ export function resetCircuitRivals(playerGridSlot = null) {
 }
 
 /**
- * Поддерживает плотность потока вокруг активного окна прорисовки (profile.drawDistance).
- * На слабых устройствах сжимает невидимый буфер за горизонтом и снижает число одновременно симулируемых машин
- * с 68 до 22–30 при сохранении естественной игровой плотности потока перед игроком.
+ * Поддерживает плотность потока вокруг активного окна видимости камеры.
  */
 export function maintainTrafficDensity() {
   if (state.gameMode === 'circuit') return;
@@ -510,6 +447,10 @@ export function maintainTrafficDensity() {
   }
 }
 
+/**
+ * Проверяет безопасность перестроения в соседнюю полосу локальным обходом окна сегментов (±28 сегментов)
+ * вместо линейного перебора всего массива state.cars.
+ */
 function canChangeToLane(car, targetLaneIdx, lanes, playerWorldZ, checkPlayerObstacle = true) {
   const targetLane = lanes[targetLaneIdx];
   if (!targetLane || targetLane.dir !== car.dir) return false;
@@ -519,58 +460,70 @@ function canChangeToLane(car, targetLaneIdx, lanes, playerWorldZ, checkPlayerObs
   const mergeDuration = 0.78;
   const carLen = car.lenZ || SEGMENT_LENGTH * 1.3;
 
-  for (let j = 0; j < state.cars.length; j++) {
-    const other = state.cars[j];
-    if (other === car) continue;
+  const segments = state.segments;
+  const totalSegs = segments.length;
+  const baseIdx = car.segment ? car.segment.index : -1;
 
-    const inTargetNow = Math.abs(other.x - targetX) < laneHalfMargin;
-    const movingIntoTarget = Math.abs(other.targetX - targetX) < laneHalfMargin;
-    if (!inTargetNow && !movingIntoTarget) continue;
+  if (baseIdx >= 0 && totalSegs > 0) {
+    const halfSpan = Math.min(28, totalSegs >> 1);
+    let scanIdx = baseIdx - halfSpan;
+    if (scanIdx < 0) scanIdx += totalSegs;
 
-    const relDz = getShortestTrackDz(car.z, other.z, state.trackLength) * car.dir;
-    const bodySpan = (carLen + (other.lenZ || SEGMENT_LENGTH * 1.3)) * 0.5;
-    const rearMargin = bodySpan + SEGMENT_LENGTH * 1.35;
-    const frontMargin = bodySpan + SEGMENT_LENGTH * 1.75;
+    for (let offset = -halfSpan; offset <= halfSpan; offset++) {
+      const segCars = segments[scanIdx].cars;
+      if (++scanIdx >= totalSegs) scanIdx = 0;
+      if (segCars.length === 0) continue;
 
-    if (relDz > -rearMargin && relDz < frontMargin) {
-      return false;
-    }
+      for (let j = 0; j < segCars.length; j++) {
+        const other = segCars[j];
+        if (other === car) continue;
 
-    const otherForwardVel = other.dir === car.dir ? other.speed : -other.speed;
-    const futureRelDz = relDz - (car.speed - otherForwardVel) * mergeDuration;
-    const minDz = Math.min(relDz, futureRelDz);
-    const maxDz = Math.max(relDz, futureRelDz);
-    if (maxDz > -(bodySpan + SEGMENT_LENGTH * 1.15) && minDz < (bodySpan + SEGMENT_LENGTH * 1.45)) {
-      return false;
+        if (Math.abs(other.x - targetX) >= laneHalfMargin && Math.abs(other.targetX - targetX) >= laneHalfMargin) {
+          continue;
+        }
+
+        const relDz = getShortestTrackDz(car.z, other.z, state.trackLength) * car.dir;
+        const bodySpan = (carLen + (other.lenZ || SEGMENT_LENGTH * 1.3)) * 0.5;
+        if (relDz > -(bodySpan + SEGMENT_LENGTH * 1.35) && relDz < bodySpan + SEGMENT_LENGTH * 1.75) {
+          return false;
+        }
+
+        const otherForwardVel = other.dir === car.dir ? other.speed : -other.speed;
+        const stepMergeDur = car.speed < MAX_SPEED * 0.15 ? 1.15 : mergeDuration;
+        const futureRelDz = relDz - (car.speed - otherForwardVel) * stepMergeDur;
+        const minDz = Math.min(relDz, futureRelDz);
+        const maxDz = Math.max(relDz, futureRelDz);
+        if (maxDz > -(bodySpan + SEGMENT_LENGTH * 1.15) && minDz < bodySpan + SEGMENT_LENGTH * 1.45) {
+          return false;
+        }
+      }
     }
   }
 
-  if (checkPlayerObstacle) {
+  // Поперечный допуск масштабирован под реальную ширину полос (включая шаг 0.43 в режиме встречки)
+  const playerClearLat = (car.w + PLAYER_WIDTH_NORM) * 0.5 + 0.07;
+  const distToTargetPlayerX = Math.abs(state.playerX - targetLane.laneX);
+  if (checkPlayerObstacle && distToTargetPlayerX < playerClearLat + 0.03) {
     const playerRelDz = getShortestTrackDz(car.z, playerWorldZ, state.trackLength) * car.dir;
-    const playerForwardVel = car.dir === 1 ? Math.max(0, state.speed) : -Math.max(0, state.speed);
-    const futurePlayerRelDz = playerRelDz - (car.speed - playerForwardVel) * 0.85;
+    const playerForwardVel = state.speed * car.dir;
+    const futurePlayerRelDz = playerRelDz - (car.speed - playerForwardVel) * 0.95;
     const minPlayerDz = Math.min(playerRelDz, futurePlayerRelDz);
     const maxPlayerDz = Math.max(playerRelDz, futurePlayerRelDz);
+
     if (
-      Math.abs(state.playerX - targetLane.laneX) < 0.34 &&
+      distToTargetPlayerX < playerClearLat &&
       maxPlayerDz > -SEGMENT_LENGTH * 3.4 &&
       minPlayerDz < SEGMENT_LENGTH * 2.7
     ) {
       return false;
     }
 
-    if (Math.abs(state.playerX - targetLane.laneX) < 0.38) {
-      if (car.dir === 1 && playerRelDz < 0) {
-        const closingSpeed = Math.max(0, state.speed) - car.speed;
-        if (closingSpeed > 0 && Math.abs(playerRelDz) / closingSpeed < 1.35) {
-          return false;
-        }
-      } else if (car.dir === -1 && playerRelDz > 0) {
-        const closingSpeed = Math.max(0, state.speed) + car.speed;
-        if (closingSpeed > 0 && playerRelDz / closingSpeed < 1.35) {
-          return false;
-        }
-      }
+    if (playerRelDz < 0) {
+      const closingSpeed = playerForwardVel - car.speed;
+      if (closingSpeed > 0 && (-playerRelDz) / closingSpeed < 1.35) return false;
+    } else {
+      const closingSpeed = car.speed - playerForwardVel;
+      if (closingSpeed > 0 && playerRelDz / closingSpeed < 1.35) return false;
     }
   }
 
@@ -589,20 +542,18 @@ function hasImmediateSideConflict(car, nextX, playerWorldZ, checkPlayerObstacle 
 
     for (let offset = -3; offset <= 3; offset++) {
       const segCars = segments[checkIdx].cars;
-      checkIdx++;
-      if (checkIdx >= totalSegs) checkIdx = 0;
-
+      if (++checkIdx >= totalSegs) checkIdx = 0;
       if (segCars.length === 0) continue;
 
       for (let j = 0; j < segCars.length; j++) {
         const other = segCars[j];
         if (other === car) continue;
-        const minLat = (car.w + other.w) * 0.54 * ROAD_WIDTH;
-        if (Math.abs(nextX - other.x) >= minLat) continue;
+        const minLat = (car.w + other.w) * 0.52 * ROAD_WIDTH;
+        const nextDist = Math.abs(nextX - other.x);
+        if (nextDist >= minLat || nextDist > Math.abs(car.x - other.x)) continue;
 
         const bodySpan = (carLen + (other.lenZ || SEGMENT_LENGTH * 1.3)) * 0.5;
-        const dz = Math.abs(getShortestTrackDz(car.z, other.z, state.trackLength));
-        if (dz < bodySpan + 45) {
+        if (Math.abs(getShortestTrackDz(car.z, other.z, state.trackLength)) < bodySpan + 45) {
           return true;
         }
       }
@@ -610,33 +561,33 @@ function hasImmediateSideConflict(car, nextX, playerWorldZ, checkPlayerObstacle 
   }
 
   if (checkPlayerObstacle) {
-    const minPlayerLat = (car.w + PLAYER_WIDTH_NORM) * 0.55 * ROAD_WIDTH;
-    if (Math.abs(nextX - state.playerX * ROAD_WIDTH) < minPlayerLat) {
+    const playerWorldX = state.playerX * ROAD_WIDTH;
+    const minPlayerLat = (car.w + PLAYER_WIDTH_NORM) * 0.52 * ROAD_WIDTH;
+    const nextDist = Math.abs(nextX - playerWorldX);
+    if (nextDist < minPlayerLat && nextDist <= Math.abs(car.x - playerWorldX)) {
       const playerDz = Math.abs(getShortestTrackDz(car.z, playerWorldZ, state.trackLength));
-      const playerBodySpan = (carLen + PLAYER_LEN_Z) * 0.5;
-      if (playerDz < playerBodySpan + 45) {
-        return true;
-      }
+      if (playerDz < (carLen + PLAYER_LEN_Z) * 0.5 + 45) return true;
     }
   }
   return false;
 }
 
 /**
- * Перенос машины между сегментами за O(1) без вызовов Array.splice()
+ * Переносит автомобиль между сегментами за O(1) без Array.splice().
  */
 export function moveCarToSegment(car) {
   const oldSeg = car.segment;
   const newSeg = findSegment(car.z);
   if (newSeg && newSeg !== oldSeg) {
-    if (oldSeg) {
-      removeCarFromList(oldSeg.cars, car);
-    }
+    if (oldSeg) removeCarFromList(oldSeg.cars, car);
     newSeg.cars.push(car);
     car.segment = newSeg;
   }
 }
 
+/**
+ * Симуляция ИИ-соперников в кольцевом Гран-при (выбор траектории, ошибки на торможении, обгоны и борьба).
+ */
 export function updateCircuitRivals(dt, isDemo = false) {
   const rivals = state.rivals;
   const segments = state.segments;
@@ -652,7 +603,6 @@ export function updateCircuitRivals(dt, isDemo = false) {
     ? GAME_CONFIG.circuit.botMistakeChance * 0.75
     : GAME_CONFIG.circuit.botMistakeChance;
 
-  // Частотно-независимые коэффициенты сглаживания (одинаковое поведение ИИ на 20/60/144/240 Гц)
   const steerResponsiveness = MathUtil.expSmoothing(7.8, dt);
   const yawResponsiveness = MathUtil.expSmoothing(10.5, dt);
   const vxDecayMult = Math.exp(-RIVAL_VX_DECAY_RATE * dt);
@@ -664,26 +614,31 @@ export function updateCircuitRivals(dt, isDemo = false) {
     if (r.bumpCooldown > 0) r.bumpCooldown = Math.max(0, r.bumpCooldown - dt);
 
     let maxAheadCurve = 0;
+    let peakAheadCurve = 0;
     let steerCurve = 0;
     let maxNearAbsCurve = 0;
+
     if (r.segment && totalSegs > 0) {
       let lookIdx = r.segment.index + 1;
       if (lookIdx >= totalSegs) lookIdx = 0;
-      for (let look = 1; look <= 24; look++) {
+      for (let look = 1; look <= 28; look++) {
         const s = segments[lookIdx];
-        lookIdx++;
-        if (lookIdx >= totalSegs) lookIdx = 0;
+        if (++lookIdx >= totalSegs) lookIdx = 0;
 
         const absC = Math.abs(s.curve);
         if (absC > maxAheadCurve) {
           maxAheadCurve = absC;
+          peakAheadCurve = s.curve;
         }
-        if (look <= 7 && absC > maxNearAbsCurve) {
+        if (look <= 8 && absC > maxNearAbsCurve) {
           maxNearAbsCurve = absC;
           steerCurve = s.curve;
         }
       }
     }
+
+    // Опорный знак кривизны виража: даже на прямой перед входом в шпильку знает реальную сторону поворота
+    const refTurnCurve = maxNearAbsCurve > 0.5 ? steerCurve : peakAheadCurve;
 
     if (r.mistakeTimer > 0) {
       r.mistakeTimer = Math.max(0, r.mistakeTimer - dt);
@@ -714,10 +669,10 @@ export function updateCircuitRivals(dt, isDemo = false) {
     let paceBoost = r.finished ? 0.86 : 1.0;
     if (!isDemo && !r.finished) {
       const gapToPlayer = r.progressZ - state.playerProgressZ;
-      if (gapToPlayer > 34 * SEGMENT_LENGTH) {
+      if (gapToPlayer > 60 * SEGMENT_LENGTH) {
         paceBoost = isHardcoreCircuit ? 0.98 : 0.95;
-      } else if (gapToPlayer < -24 * SEGMENT_LENGTH) {
-        paceBoost = isHardcoreCircuit ? 1.03 : 1.01;
+      } else if (gapToPlayer < -45 * SEGMENT_LENGTH) {
+        paceBoost = isHardcoreCircuit ? 1.03 : 1.015;
       }
     }
 
@@ -729,17 +684,16 @@ export function updateCircuitRivals(dt, isDemo = false) {
       cornerFactor *= 0.88;
     }
 
-    const rawTargetSpeed = MAX_SPEED * r.skill * diffSpeedMult * paceBoost * cornerFactor;
-    let targetSpeed = Math.min(MAX_SPEED * 0.995, rawTargetSpeed);
+    let targetSpeed = Math.min(MAX_SPEED * 0.995, MAX_SPEED * r.skill * diffSpeedMult * paceBoost * cornerFactor);
 
     let closestDirectGap = Infinity;
     let directLeaderSpeed = targetSpeed;
     const rLen = r.lenZ || PLAYER_LEN_Z;
+
     for (let j = 0; j < rivals.length; j++) {
       if (i === j) continue;
       const other = rivals[j];
-      const latDiff = Math.abs((r.x - other.x) / ROAD_WIDTH);
-      if (latDiff >= (r.w + other.w) * 0.55) continue;
+      if (Math.abs((r.x - other.x) / ROAD_WIDTH) >= (r.w + other.w) * 0.55) continue;
 
       const dz = getShortestTrackDz(r.z, other.z, trackLength);
       if (dz > 35 && dz < SEGMENT_LENGTH * 3.4 && dz < closestDirectGap) {
@@ -747,6 +701,18 @@ export function updateCircuitRivals(dt, isDemo = false) {
         directLeaderSpeed = other.speed;
       }
     }
+
+    // Учитываем впереди идущего игрока, если бот заблокирован по полосе и не успел сместиться для обгона
+    if (!isDemo && r.mistakeType !== 'late_brake') {
+      if (Math.abs((r.x / ROAD_WIDTH) - state.playerX) < (r.w + PLAYER_WIDTH_NORM) * 0.50) {
+        const pDz = getShortestTrackDz(r.z, playerWorldZ, trackLength);
+        if (pDz > 35 && pDz < SEGMENT_LENGTH * 2.4 && pDz < closestDirectGap) {
+          closestDirectGap = pDz;
+          directLeaderSpeed = Math.max(0, state.speed);
+        }
+      }
+    }
+
     const rivalSafeCenterGap = rLen + SEGMENT_LENGTH * 0.72;
     if (closestDirectGap < rivalSafeCenterGap) {
       const gapErr = closestDirectGap - rivalSafeCenterGap;
@@ -768,10 +734,10 @@ export function updateCircuitRivals(dt, isDemo = false) {
       let desiredNormX = MathUtil.clamp(-steerCurve * 0.068 + r.lineBias * 0.35, -0.70, 0.70);
 
       if (r.mistakeType === 'wide_entry' || r.mistakeType === 'late_brake') {
-        const outsideDir = steerCurve >= 0 ? -1 : 1;
+        const outsideDir = refTurnCurve === 0 ? (r.lineBias >= 0 ? 1 : -1) : (refTurnCurve > 0 ? -1 : 1);
         desiredNormX = MathUtil.clamp(outsideDir * (0.76 + 0.24 * r.mistakeSeverity), -0.96, 0.96);
       } else if (r.mistakeType === 'early_apex') {
-        const insideDir = steerCurve >= 0 ? 1 : -1;
+        const insideDir = refTurnCurve === 0 ? (r.lineBias >= 0 ? -1 : 1) : (refTurnCurve > 0 ? 1 : -1);
         desiredNormX = MathUtil.clamp(insideDir * (0.82 + 0.22 * r.mistakeSeverity), -0.98, 0.98);
       }
 
@@ -781,8 +747,7 @@ export function updateCircuitRivals(dt, isDemo = false) {
       for (let j = 0; j < rivals.length; j++) {
         if (i === j) continue;
         const other = rivals[j];
-        const latDiff = Math.abs((r.x - other.x) / ROAD_WIDTH);
-        if (latDiff >= (r.w + other.w) * 0.68) continue;
+        if (Math.abs((r.x - other.x) / ROAD_WIDTH) >= (r.w + other.w) * 0.68) continue;
 
         const dz = getShortestTrackDz(r.z, other.z, trackLength);
         if (dz > 45 && dz < closestBlockDist) {
@@ -791,14 +756,11 @@ export function updateCircuitRivals(dt, isDemo = false) {
         }
       }
 
-      if (!isDemo) {
-        const latDiff = Math.abs((r.x / ROAD_WIDTH) - state.playerX);
-        if (latDiff < (r.w + PLAYER_WIDTH_NORM) * 0.72) {
-          const pDz = getShortestTrackDz(r.z, playerWorldZ, trackLength);
-          if (pDz > 45 && pDz < closestBlockDist) {
-            closestBlockDist = pDz;
-            blockerNormX = state.playerX;
-          }
+      if (!isDemo && Math.abs((r.x / ROAD_WIDTH) - state.playerX) < (r.w + PLAYER_WIDTH_NORM) * 0.72) {
+        const pDz = getShortestTrackDz(r.z, playerWorldZ, trackLength);
+        if (pDz > 45 && pDz < closestBlockDist) {
+          closestBlockDist = pDz;
+          blockerNormX = state.playerX;
         }
       }
 
@@ -814,7 +776,7 @@ export function updateCircuitRivals(dt, isDemo = false) {
     const steerDiff = r.targetX - r.x;
     const maxLatSpeed = ROAD_WIDTH * (r.mistakeType === 'late_brake' ? 0.74 : 1.04);
     const desiredLatVel = MathUtil.clamp(steerDiff * 3.4, -maxLatSpeed, maxLatSpeed);
-    r.latVel = MathUtil.lerp(r.latVel || 0, desiredLatVel, steerResponsiveness);
+    r.latVel = MathUtil.lerp(r.latVel, desiredLatVel, steerResponsiveness);
     r.x += r.latVel * dt;
 
     if (r.segment && r.mistakeType === 'late_brake') {
@@ -860,24 +822,21 @@ export function updateCircuitRivals(dt, isDemo = false) {
       const cornerYaw = r.segment
         ? MathUtil.clamp(r.segment.curve * 0.019 * (r.speed / MAX_SPEED), -0.11, 0.11)
         : 0;
-      const driftYaw = (r.mistakeType === 'late_brake' || r.mistakeType === 'wide_entry') && r.segment
-        ? Math.sign(r.segment.curve) * 0.095 * r.mistakeSeverity
+      const driftCurve = r.segment && Math.abs(r.segment.curve) > 0.3 ? r.segment.curve : refTurnCurve;
+      const driftYaw = (r.mistakeType === 'late_brake' || r.mistakeType === 'wide_entry')
+        ? Math.sign(driftCurve) * 0.095 * r.mistakeSeverity
         : 0;
-      const targetYaw = r.speed > 20
-        ? MathUtil.clamp(steerYaw + cornerYaw + driftYaw, -0.36, 0.36)
-        : 0;
-      r.yaw = MathUtil.lerp(r.yaw || 0, targetYaw, yawResponsiveness);
+      const targetYaw = r.speed > 20 ? MathUtil.clamp(steerYaw + cornerYaw + driftYaw, -0.36, 0.36) : 0;
+      r.yaw = MathUtil.lerp(r.yaw, targetYaw, yawResponsiveness);
     } else {
       r.yaw = 0;
     }
 
     const dzMove = r.speed * dt;
     r.progressZ += dzMove;
-    r.z = (((r.z + dzMove) % trackLength) + trackLength) % trackLength;
+    r.z = MathUtil.wrap(r.z + dzMove, trackLength);
     moveCarToSegment(r);
 
-    // Следы торможения ботов записываем только в пределах видимости камеры и отключаем на пресете Low,
-    // чтобы невидимые боты на другой стороне кольца не перезаписывали следы игрока и не плодили лишние draw calls
     const rivalNormX = r.x / ROAD_WIDTH;
     if (
       !isDemo &&
@@ -887,8 +846,7 @@ export function updateCircuitRivals(dt, isDemo = false) {
       r.speed > MAX_SPEED * 0.35 &&
       (r.braking || r.mistakeType === 'late_brake')
     ) {
-      const rearZ = (((r.z - rLen * 0.42) % trackLength) + trackLength) % trackLength;
-      recordSkidMarks(rearZ, rivalNormX, 0.44, Math.max(18, dzMove), r);
+      recordSkidMarks(MathUtil.wrap(r.z - rLen * 0.42, trackLength), rivalNormX, 0.44, Math.max(18, dzMove), r);
     } else {
       r.prevSkidSample = null;
     }
@@ -898,7 +856,11 @@ export function updateCircuitRivals(dt, isDemo = false) {
       r.finishTime = state.raceElapsedTime;
       state.rivalsFinishedCount++;
       if (state.rivalsFinishedCount === 1) {
-        state.raceFinishCountdown = GAME_CONFIG.circuit.finishGraceSec;
+        // Адаптивное льготное время на финиш с учётом протяжённости сгенерированного кольца
+        state.raceFinishCountdown = Math.max(
+          GAME_CONFIG.circuit.finishGraceSec,
+          Math.min(30, Math.round(totalSegs / 75))
+        );
         showBanner(
           t('bannerRivalFinishedFirst', {
             name: r.name,
@@ -911,7 +873,7 @@ export function updateCircuitRivals(dt, isDemo = false) {
     }
   }
 
-  // Взаимодействие между ботами
+  // Силовая борьба и разрешение контактов между ИИ-соперниками
   for (let i = 0; i < rivals.length; i++) {
     const a = rivals[i];
     const aLen = a.lenZ || PLAYER_LEN_Z;
@@ -921,13 +883,10 @@ export function updateCircuitRivals(dt, isDemo = false) {
       const dx = a.x - b.x;
       if (Math.abs(dx) >= minLat) continue;
 
-      const bLen = b.lenZ || PLAYER_LEN_Z;
-      const bodySpan = (aLen + bLen) * 0.5;
-      const minGapZ = bodySpan + 16;
-
+      const bodySpan = (aLen + (b.lenZ || PLAYER_LEN_Z)) * 0.5;
       const dz = getShortestTrackDz(a.z, b.z, trackLength);
       const absDz = Math.abs(dz);
-      if (absDz >= minGapZ) continue;
+      if (absDz >= bodySpan + 16) continue;
 
       if (
         !isDemo &&
@@ -962,8 +921,7 @@ export function updateCircuitRivals(dt, isDemo = false) {
         ) {
           const screenScale = a.segment.p1.screen.scale || 0;
           const baseScreenY = a.segment.p1.screen.y;
-          const midX = (a.x + b.x) * 0.5;
-          const screenX = a.segment.p1.screen.x + screenScale * midX * PROJ_HALF_WIDTH;
+          const screenX = a.segment.p1.screen.x + screenScale * ((a.x + b.x) * 0.5) * PROJ_HALF_WIDTH;
           if (screenScale > 0 && screenX > 0 && screenX < state.logicalWidth && baseScreenY <= a.segment.clip) {
             if (state.settings.particlesEnabled) {
               const sparkLift = Math.min(18, screenScale * ROAD_WIDTH * PROJ_HALF_WIDTH * 0.06);
@@ -996,7 +954,7 @@ export function updateCircuitRivals(dt, isDemo = false) {
         trailer.braking = true;
         if (absDz < bodySpan) {
           const sep = bodySpan - absDz;
-          trailer.z = (((trailer.z - sep) % trackLength) + trackLength) % trackLength;
+          trailer.z = MathUtil.wrap(trailer.z - sep, trackLength);
           trailer.progressZ -= sep;
           moveCarToSegment(trailer);
         }
@@ -1005,6 +963,9 @@ export function updateCircuitRivals(dt, isDemo = false) {
   }
 }
 
+/**
+ * Покадровое обновление гражданского потока (или вызов updateCircuitRivals в кольцевом режиме).
+ */
 export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
   if (state.gameMode === 'circuit') {
     updateCircuitRivals(dt, !checkPlayerObstacle || state.gameState !== STATE.PLAYING);
@@ -1021,7 +982,6 @@ export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
   const playerWorldZ = getPlayerWorldZ();
   const lanes = getLaneConfigs();
 
-  // Предрасчитанные частотно-независимые коэффициенты сглаживания для всех машин потока
   const dmgLatSmooth = MathUtil.expSmoothing(8.0, dt);
   const dmgYawSmooth = MathUtil.expSmoothing(6.0, dt);
   const preDelayLatSmooth = MathUtil.expSmoothing(10.0, dt);
@@ -1044,51 +1004,55 @@ export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
       car.laneChangeTimer = 0;
       car.highBeamFlashTimer = 0;
       car.targetX = car.x;
-      car.latVel = MathUtil.lerp(car.latVel || 0, 0, dmgLatSmooth);
-      car.yaw = MathUtil.lerp(car.yaw || 0, 0, dmgYawSmooth);
+      // Остановившаяся машина не скользит поперёк асфальта и не доворачивает кузов на месте
+      if (car.speed > 8) {
+        const moveScale = MathUtil.clamp(car.speed / 180, 0, 1);
+        car.latVel = MathUtil.lerp(car.latVel, 0, dmgLatSmooth);
+        car.yaw = MathUtil.lerp(car.yaw, 0, dmgYawSmooth * moveScale);
+      } else {
+        car.latVel = 0;
+      }
       car.braking = true;
       if (car.speed > 0) {
         car.speed = Math.max(0, car.speed - car.brakeForce * dt);
         if (car.speed > 0) {
-          car.z = (((car.z + car.dir * car.speed * dt) % trackLength) + trackLength) % trackLength;
+          car.z = MathUtil.wrap(car.z + car.dir * car.speed * dt, trackLength);
           moveCarToSegment(car);
         }
       }
       continue;
     }
 
-    if (car.laneCooldown > 0) {
-      car.laneCooldown = Math.max(0, car.laneCooldown - dt);
-    }
+    if (car.laneCooldown > 0) car.laneCooldown = Math.max(0, car.laneCooldown - dt);
+    car.signalElapsed = car.turnSignal !== 0 ? car.signalElapsed + dt : 0;
 
-    if (car.turnSignal !== 0) {
-      car.signalElapsed += dt;
-    } else {
-      car.signalElapsed = 0;
-    }
-
+    // Разрешаем руление с места только при активном выезде в свободную полосу (стоячие машины в полосе неподвижны)
     const isChangingLane = Math.abs(car.x - car.targetX) > 2.5;
+    const isPullingOut = isChangingLane && car.signalPreDelay <= 0;
+    const steerMotionScale = car.speed > 8
+      ? MathUtil.clamp(car.speed / (MAX_SPEED * 0.16), isPullingOut ? 0.52 : 0, 1)
+      : (isPullingOut ? 0.50 : 0);
 
     if (isChangingLane) {
-      car.laneChangeTimer += dt;
-      if (car.laneChangeTimer > 2.1) {
-        abortLaneChange(car, lanes, 0.6);
-      }
+      if (steerMotionScale > 0 || car.signalPreDelay > 0) car.laneChangeTimer += dt;
+      if (car.laneChangeTimer > 2.8) abortLaneChange(car, lanes, 0.6);
     } else {
       car.laneChangeTimer = 0;
     }
 
-    if (car.signalPreDelay > 0 && isChangingLane) {
+    if (steerMotionScale === 0 && car.signalPreDelay <= 0) {
+      car.latVel = 0;
+    } else if (car.signalPreDelay > 0 && isChangingLane) {
       car.signalPreDelay = Math.max(0, car.signalPreDelay - dt);
-      car.latVel = MathUtil.lerp(car.latVel || 0, 0, preDelayLatSmooth);
+      car.latVel = MathUtil.lerp(car.latVel, 0, preDelayLatSmooth);
       if (hasImmediateSideConflict(car, (car.x + car.targetX) * 0.5, playerWorldZ, checkPlayerObstacle)) {
         abortLaneChange(car, lanes, 0.45);
       }
     } else if (isChangingLane) {
       const diff = car.targetX - car.x;
-      const maxLaneChangeSpeed = ROAD_WIDTH * 0.74;
+      const maxLaneChangeSpeed = ROAD_WIDTH * 0.74 * steerMotionScale;
       const desiredLatVel = MathUtil.clamp(diff * 3.1, -maxLaneChangeSpeed, maxLaneChangeSpeed);
-      car.latVel = MathUtil.lerp(car.latVel || 0, desiredLatVel, mergeLatSmooth);
+      car.latVel = MathUtil.lerp(car.latVel, desiredLatVel, mergeLatSmooth);
       const candidateX = car.x + car.latVel * dt;
 
       const prevLane = lanes[car.prevLaneIndex];
@@ -1097,12 +1061,9 @@ export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
       const movedSpan = prevLane ? Math.abs(car.x - prevLane.laneX * ROAD_WIDTH) : 0;
       const progressRatio = isRealLaneMerge ? (movedSpan / totalSpan) : 0;
 
-      if (progressRatio < 0.85 && hasImmediateSideConflict(car, candidateX, playerWorldZ, checkPlayerObstacle)) {
-        if (isRealLaneMerge) {
-          abortLaneChange(car, lanes, 0.5);
-        } else {
-          car.latVel = 0;
-        }
+      if (hasImmediateSideConflict(car, candidateX, playerWorldZ, checkPlayerObstacle)) {
+        if (isRealLaneMerge && progressRatio < 0.85) abortLaneChange(car, lanes, 0.5);
+        else car.latVel = 0;
       } else {
         car.x = candidateX;
         if (Math.abs(car.x - car.targetX) <= 3.0 && Math.abs(car.latVel) < 42) {
@@ -1114,8 +1075,8 @@ export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
         }
       }
     } else {
-      if (car.x !== car.targetX) {
-        car.x = MathUtil.lerp(car.x, car.targetX, centerXSmooth);
+      if (car.x !== car.targetX && !hasImmediateSideConflict(car, car.targetX, playerWorldZ, checkPlayerObstacle)) {
+        car.x = MathUtil.lerp(car.x, car.targetX, centerXSmooth * steerMotionScale);
         if (Math.abs(car.x - car.targetX) < 0.5) car.x = car.targetX;
       }
       if (car.latVel !== 0) {
@@ -1124,35 +1085,33 @@ export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
       }
       if (car.signalHoldAfter > 0) {
         car.signalHoldAfter = Math.max(0, car.signalHoldAfter - dt);
-        if (car.signalHoldAfter <= 0) {
-          car.turnSignal = 0;
-        }
+        if (car.signalHoldAfter <= 0) car.turnSignal = 0;
       } else {
         car.turnSignal = 0;
       }
     }
 
-    // Исключаем вызов Math.atan2 для 95% прямолинейно идущих машин потока (latVel === 0)
-    const latVel = car.latVel || 0;
-    const laneChangeYaw = Math.abs(latVel) > 0.5
-      ? Math.atan2(latVel, Math.max(380, car.speed)) * car.dir * 1.48
-      : 0;
-    const roadCurveYaw = car.segment && car.segment.curve !== 0
-      ? MathUtil.clamp(car.segment.curve * 0.015 * (car.speed / MAX_SPEED), -0.09, 0.09) * car.dir
-      : 0;
-    const targetYaw = car.speed > 15
-      ? MathUtil.clamp(laneChangeYaw + roadCurveYaw, -0.34, 0.34)
-      : 0;
-    if (Math.abs((car.yaw || 0) - targetYaw) > 1e-4) {
-      car.yaw = MathUtil.lerp(car.yaw || 0, targetYaw, yawSmooth);
-    } else {
-      car.yaw = targetYaw;
+    if (steerMotionScale > 0) {
+      const laneChangeYaw = Math.abs(car.latVel) > 0.5
+        ? Math.atan2(car.latVel, Math.max(380, car.speed)) * car.dir * 1.48
+        : 0;
+      const roadCurveYaw = car.segment && car.segment.curve !== 0
+        ? MathUtil.clamp(car.segment.curve * 0.015 * (car.speed / MAX_SPEED), -0.09, 0.09) * car.dir
+        : 0;
+      const targetYaw = (car.speed > 15 || isPullingOut)
+        ? MathUtil.clamp(laneChangeYaw + roadCurveYaw, -0.34, 0.34)
+        : 0;
+      const effYawSmooth = yawSmooth * steerMotionScale;
+      car.yaw = Math.abs(car.yaw - targetYaw) > 1e-4 ? MathUtil.lerp(car.yaw, targetYaw, effYawSmooth) : targetYaw;
     }
 
-    // Локальное сканирование препятствий впереди без деления по модулю в цикле и с быстрым отсечением по X
+    // Сканирование помех впереди с разделением текущей и целевой полосы (для плавного объезда стоячих препятствий)
     let closestGap = Infinity;
     let obstacleSpeed = 0;
     let obstacleLenZ = SEGMENT_LENGTH * 1.3;
+    let obstacleWorldX = car.x;
+    let obstacleMinClearLat = ROAD_WIDTH * 0.22;
+    let obstacleBlocksTargetLane = true;
     let blockedByOncomingPlayer = false;
 
     const carLen = car.lenZ || SEGMENT_LENGTH * 1.3;
@@ -1175,66 +1134,97 @@ export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
           const other = segCars[j];
           if (other === car) continue;
 
-          const minLatNorm = (car.w + other.w) * 0.60;
-          const dCurrCurr = Math.abs((car.x - other.x) / ROAD_WIDTH);
-          const dTargCurr = Math.abs((car.targetX - other.x) / ROAD_WIDTH);
-          const dCurrTarg = Math.abs((car.x - other.targetX) / ROAD_WIDTH);
-          const dTargTarg = Math.abs((car.targetX - other.targetX) / ROAD_WIDTH);
-          const effectiveLat = Math.min(dCurrCurr, dTargCurr, dCurrTarg, dTargTarg);
-          if (effectiveLat >= minLatNorm) continue;
+          const minLatWorld = (car.w + other.w) * 0.56 * ROAD_WIDTH;
+          const distCurrX = Math.abs(car.x - other.x);
+          const distTargX = isChangingLane ? Math.abs(car.targetX - other.x) : distCurrX;
+          if (Math.min(distCurrX, distTargX) >= minLatWorld) continue;
 
+          const bodySpanOther = (carLen + (other.lenZ || SEGMENT_LENGTH * 1.3)) * 0.5;
           const forwardDist = getShortestTrackDz(car.z, other.z, trackLength) * dirStep;
-          if (forwardDist > 10 && forwardDist < TRAFFIC_SCAN_DIST_Z && forwardDist < closestGap) {
+          if (forwardDist > bodySpanOther * 0.55 && forwardDist < TRAFFIC_SCAN_DIST_Z && forwardDist < closestGap) {
             closestGap = forwardDist;
             obstacleSpeed = other.dir === dirStep ? other.speed : 0;
             obstacleLenZ = other.lenZ || SEGMENT_LENGTH * 1.3;
+            obstacleWorldX = other.x;
+            obstacleMinClearLat = minLatWorld;
+            obstacleBlocksTargetLane = distTargX < minLatWorld;
           }
         }
       }
     }
 
     if (checkPlayerObstacle) {
-      const latCurr = Math.abs((car.x / ROAD_WIDTH) - state.playerX);
-      const latTarg = Math.abs((car.targetX / ROAD_WIDTH) - state.playerX);
-      const playerLat = Math.min(latCurr, latTarg);
-      const maxCheckLat = (car.w + PLAYER_WIDTH_NORM) * 0.62;
+      const playerWorldX = state.playerX * ROAD_WIDTH;
+      const actualLat = Math.abs((car.x / ROAD_WIDTH) - state.playerX);
+      const targetLat = isChangingLane ? Math.abs((car.targetX / ROAD_WIDTH) - state.playerX) : actualLat;
+      const effectivePlayerLat = Math.min(actualLat, targetLat);
+      const bodySpanPlayer = (carLen + PLAYER_LEN_Z) * 0.5;
+      const clearPullOutLatNorm = (car.w + PLAYER_WIDTH_NORM) * 0.57;
 
-      if (playerLat < maxCheckLat) {
+      if (effectivePlayerLat < clearPullOutLatNorm) {
         const playerForwardDist = getShortestTrackDz(car.z, playerWorldZ, trackLength) * car.dir;
         const oncomingDetectRange = car.dir === -1 ? ONCOMING_DETECT_DIST_Z : TRAFFIC_SCAN_DIST_Z;
-        if (playerForwardDist > 10 && playerForwardDist < oncomingDetectRange) {
-          const isOncomingThreat = car.dir === -1 && state.playerX < -0.05;
-          const brakeLatThreshold = (car.w + PLAYER_WIDTH_NORM) * (car.dir === -1 ? 0.50 : 0.62);
-          const warnLatThreshold = (car.w + PLAYER_WIDTH_NORM) * 0.58;
 
-          if ((car.dir === 1 || isOncomingThreat) && playerLat < brakeLatThreshold) {
+        if (playerForwardDist > bodySpanPlayer * 0.55 && playerForwardDist < oncomingDetectRange) {
+          const brakeLatThreshold = isChangingLane ? clearPullOutLatNorm : (car.w + PLAYER_WIDTH_NORM) * 0.52;
+          const isOncomingThreat = car.dir === -1 && (state.playerX < -0.02 || effectivePlayerLat < brakeLatThreshold);
+          const playerVelAlongDir = state.speed * car.dir;
+          const isPlayerPullingAwayFast =
+            car.dir === 1 && playerVelAlongDir > Math.max(car.speed, car.baseSpeed) + MAX_SPEED * 0.06;
+
+          if ((car.dir === 1 || isOncomingThreat) && !isPlayerPullingAwayFast && effectivePlayerLat < brakeLatThreshold) {
             if (playerForwardDist < TRAFFIC_SCAN_DIST_Z && playerForwardDist < closestGap) {
               closestGap = playerForwardDist;
-              obstacleSpeed = car.dir === 1 ? Math.max(0, state.speed) : 0;
+              obstacleSpeed = Math.max(0, playerVelAlongDir);
               obstacleLenZ = PLAYER_LEN_Z;
-              if (car.dir === -1) {
-                blockedByOncomingPlayer = true;
-              }
+              obstacleWorldX = playerWorldX;
+              obstacleMinClearLat = clearPullOutLatNorm * ROAD_WIDTH;
+              obstacleBlocksTargetLane = targetLat < (car.w + PLAYER_WIDTH_NORM) * 0.52;
+              if (car.dir === -1) blockedByOncomingPlayer = true;
             }
           }
 
-          if (isOncomingThreat && playerLat < warnLatThreshold && state.gameState === STATE.PLAYING) {
-            car.highBeamFlashTimer = Math.max(car.highBeamFlashTimer, 0.45);
-            if (car.hornCooldown <= 0 && playerForwardDist < ONCOMING_HORN_DIST_Z) {
-              car.hornCooldown = 2.6 + Math.random() * 1.2;
-              audio.playOncomingHorn(car.type);
+          if (state.gameState === STATE.PLAYING) {
+            if (isOncomingThreat) {
+              car.highBeamFlashTimer = Math.max(car.highBeamFlashTimer, 0.45);
+              if (car.hornCooldown <= 0 && playerForwardDist < ONCOMING_HORN_DIST_Z) {
+                car.hornCooldown = 2.6 + Math.random() * 1.2;
+                audio.playOncomingHorn(car.type);
+              }
+            } else if (
+              car.dir === 1 &&
+              actualLat < (car.w + PLAYER_WIDTH_NORM) * 0.52 &&
+              playerForwardDist < SEGMENT_LENGTH * 9.5 &&
+              (playerVelAlongDir <= MAX_SPEED * 0.08 ||
+                (playerVelAlongDir < car.baseSpeed * 0.55 &&
+                  (car.speed - playerVelAlongDir > MAX_SPEED * 0.10 || car.speed < car.baseSpeed * 0.35)))
+            ) {
+              // Попутный водитель сигналит стоящему или резко замедлившемуся перед ним игроку
+              car.highBeamFlashTimer = Math.max(car.highBeamFlashTimer, 0.35);
+              if (car.hornCooldown <= 0) {
+                car.hornCooldown = 2.4 + Math.random() * 1.3;
+                audio.playOncomingHorn(car.type);
+              }
             }
           }
         }
       }
     }
 
-    const caughtSlowTraffic =
+    const bodySpanObstacle = (carLen + obstacleLenZ) * 0.5;
+    if (
       closestGap < TRAFFIC_SCAN_DIST_Z &&
-      car.baseSpeed > obstacleSpeed * 1.03;
-
-    if (caughtSlowTraffic && !blockedByOncomingPlayer && car.laneCooldown <= 0 && !isChangingLane) {
-      const firstShift = Math.random() < 0.5 ? -1 : 1;
+      closestGap > bodySpanObstacle * 0.92 &&
+      car.baseSpeed > obstacleSpeed * 1.03 &&
+      !blockedByOncomingPlayer &&
+      car.laneCooldown <= 0 &&
+      !isChangingLane
+    ) {
+      // Предпочитаем объезд в сторону, где больше поперечный запас от препятствия
+      const offsetFromObstacle = car.x - obstacleWorldX;
+      const firstShift = Math.abs(offsetFromObstacle) > 20
+        ? (offsetFromObstacle > 0 ? 1 : -1)
+        : (Math.random() < 0.5 ? -1 : 1);
       let startedLaneChange = false;
 
       for (let k = 0; k < 2; k++) {
@@ -1245,7 +1235,7 @@ export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
           car.laneIndex = candIdx;
           car.targetX = newTargetX;
           car.turnSignal = Math.sign(newTargetX - car.x);
-          car.signalPreDelay = 0.20;
+          car.signalPreDelay = car.speed < MAX_SPEED * 0.05 ? 0.18 : 0.20;
           car.signalElapsed = 0;
           car.laneChangeTimer = 0;
           car.laneCooldown = 1.1 + Math.random() * 0.7;
@@ -1260,70 +1250,115 @@ export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
     }
 
     if (closestGap < TRAFFIC_SCAN_DIST_Z) {
-      const bodySpan = (carLen + obstacleLenZ) * 0.5;
-      const targetClearGap = MathUtil.clamp(
-        MIN_CLEAR_BUMPER_GAP_Z + obstacleSpeed * HEADWAY_TIME_SEC,
-        MIN_CLEAR_BUMPER_GAP_Z,
-        MAX_CLEAR_BUMPER_GAP_Z
-      );
-      const desiredCenterGap = bodySpan + targetClearGap;
-      const emergencyCenterGap = bodySpan + 85;
-      const gapError = closestGap - desiredCenterGap;
+      const bodySpan = bodySpanObstacle;
+      const isStoppedObstacle = obstacleSpeed <= 10;
+      const isPullingOutAroundObstacle = isPullingOut && !obstacleBlocksTargetLane;
 
-      if (closestGap <= emergencyCenterGap) {
-        car.braking = true;
-        car.brakeHoldTimer = 0.24;
-        const safeRetreatSpeed = obstacleSpeed <= 5 ? 0 : Math.max(0, obstacleSpeed - MAX_SPEED * 0.08);
-        car.speed = Math.max(safeRetreatSpeed, car.speed - MAX_SPEED * 2.2 * dt);
-        if (obstacleSpeed <= 5 && closestGap <= bodySpan + 45) {
-          car.speed = 0;
+      if (isPullingOutAroundObstacle) {
+        // Плавный выезд из-за стоячей/медленной машины: рассчитываем скорость так, чтобы гарантированно обойти её угол
+        const pullOutRunway = closestGap - (bodySpan + 38);
+        if (pullOutRunway <= 0) {
+          car.speed = Math.max(0, Math.min(car.speed, obstacleSpeed) - MAX_SPEED * 1.8 * dt);
+        } else {
+          const remLat = Math.max(0, obstacleMinClearLat - Math.abs(car.x - obstacleWorldX)) + 24;
+          const timeToClear = Math.max(0.20, remLat / (ROAD_WIDTH * 0.50));
+          const pullOutTargetSpeed = Math.min(car.baseSpeed, obstacleSpeed + (pullOutRunway * 0.80) / timeToClear);
+          if (car.speed < pullOutTargetSpeed) {
+            car.braking = false;
+            car.speed = Math.min(car.baseSpeed, pullOutTargetSpeed, car.speed + MAX_SPEED * 0.32 * dt);
+          } else {
+            car.braking = car.speed > pullOutTargetSpeed + 60;
+            car.speed = Math.max(pullOutTargetSpeed, car.speed - MAX_SPEED * 1.2 * dt);
+          }
         }
       } else {
-        const desiredSpeed = gapError >= 0
-          ? obstacleSpeed + gapError * 1.15
-          : Math.max(0, obstacleSpeed + gapError * 1.45);
+        const minClearGap = isStoppedObstacle ? SEGMENT_LENGTH * 1.15 : MIN_CLEAR_BUMPER_GAP_Z;
+        const targetClearGap = MathUtil.clamp(
+          minClearGap + obstacleSpeed * HEADWAY_TIME_SEC,
+          minClearGap,
+          MAX_CLEAR_BUMPER_GAP_Z
+        );
+        const desiredCenterGap = bodySpan + targetClearGap;
+        const emergencyCenterGap = bodySpan + (isStoppedObstacle ? 115 : 85);
+        const gapError = closestGap - desiredCenterGap;
 
-        if (car.speed > desiredSpeed + 35) {
-          car.braking = true;
-          car.brakeHoldTimer = 0.22;
-          const closingVel = Math.max(0, car.speed - obstacleSpeed);
-          const safeRunway = Math.max(40, closestGap - emergencyCenterGap);
-          const kinematicDecel = (closingVel * closingVel) / (2 * safeRunway);
-          const decelRate = Math.max(
-            MAX_SPEED * (gapError < 260 ? 1.25 : 0.78),
-            Math.min(MAX_SPEED * 2.4, kinematicDecel * 1.18)
-          );
-          car.speed = Math.max(desiredSpeed, car.speed - decelRate * dt);
-        } else if (car.speed > desiredSpeed && car.brakeHoldTimer > 0) {
-          car.braking = true;
-          car.speed = Math.max(desiredSpeed, car.speed - MAX_SPEED * 0.45 * dt);
-        } else {
-          if (car.brakeHoldTimer <= 0) {
-            car.braking = false;
+        if (closestGap <= emergencyCenterGap) {
+          if (isStoppedObstacle && car.speed <= 10) {
+            car.speed = 0;
+            car.braking = true;
+            car.brakeHoldTimer = 0.24;
+          } else if (car.speed > obstacleSpeed) {
+            car.braking = true;
+            car.brakeHoldTimer = 0.24;
+            const safeRetreatSpeed = isStoppedObstacle
+              ? 0
+              : Math.min(car.speed, Math.max(0, obstacleSpeed - MAX_SPEED * 0.08));
+            car.speed = Math.max(safeRetreatSpeed, car.speed - MAX_SPEED * 2.2 * dt);
+            if (isStoppedObstacle && closestGap <= bodySpan + 55) car.speed = 0;
+          } else {
+            if (car.brakeHoldTimer <= 0) car.braking = false;
+            if (car.speed < car.baseSpeed) {
+              car.speed = Math.min(car.baseSpeed, car.speed + MAX_SPEED * 0.28 * dt);
+            }
           }
-          car.speed = Math.min(car.baseSpeed, desiredSpeed, car.speed + MAX_SPEED * 0.34 * dt);
+        } else {
+          let desiredSpeed;
+          if (isStoppedObstacle) {
+            desiredSpeed = (gapError <= 12 || (car.speed <= 8 && gapError < SEGMENT_LENGTH * 0.95))
+              ? 0
+              : Math.sqrt(2 * (MAX_SPEED * 0.50) * gapError);
+          } else {
+            desiredSpeed = gapError >= 0
+              ? obstacleSpeed + gapError * 1.15
+              : Math.max(0, obstacleSpeed + gapError * 1.45);
+          }
+
+          if (desiredSpeed <= 0) {
+            car.braking = true;
+            car.brakeHoldTimer = 0.22;
+            car.speed = Math.max(0, car.speed - MAX_SPEED * 0.95 * dt);
+          } else if (car.speed > desiredSpeed + (isStoppedObstacle ? 0 : 35)) {
+            car.braking = true;
+            car.brakeHoldTimer = 0.22;
+            const closingVel = Math.max(0, car.speed - obstacleSpeed);
+            const safeRunway = Math.max(40, closestGap - emergencyCenterGap);
+            const kinematicDecel = (closingVel * closingVel) / (2 * safeRunway);
+            const decelRate = Math.max(
+              MAX_SPEED * (gapError < 260 ? 1.25 : 0.78),
+              Math.min(MAX_SPEED * 2.4, kinematicDecel * 1.18)
+            );
+            car.speed = Math.max(desiredSpeed, car.speed - decelRate * dt);
+          } else if (car.speed > desiredSpeed && car.brakeHoldTimer > 0) {
+            car.braking = true;
+            car.speed = Math.max(desiredSpeed, car.speed - MAX_SPEED * 0.45 * dt);
+          } else {
+            if (car.brakeHoldTimer <= 0) car.braking = false;
+            if (car.speed <= car.baseSpeed) {
+              car.speed = Math.min(car.baseSpeed, desiredSpeed, car.speed + MAX_SPEED * 0.34 * dt);
+            } else {
+              car.speed = Math.max(car.baseSpeed, car.speed - MAX_SPEED * 0.22 * dt);
+            }
+          }
         }
       }
     } else {
-      if (car.brakeHoldTimer <= 0) {
-        car.braking = false;
-      }
+      if (car.brakeHoldTimer <= 0) car.braking = false;
       if (car.speed < car.baseSpeed) {
         car.speed = Math.min(car.baseSpeed, car.speed + MAX_SPEED * 0.34 * dt);
+      } else if (car.speed > car.baseSpeed) {
+        car.speed = Math.max(car.baseSpeed, car.speed - MAX_SPEED * 0.22 * dt);
       }
     }
 
     if (car.speed > 0) {
-      car.z = (((car.z + car.dir * car.speed * dt) % trackLength) + trackLength) % trackLength;
+      car.z = MathUtil.wrap(car.z + car.dir * car.speed * dt, trackLength);
       moveCarToSegment(car);
     }
   }
 
-  // Локальный пост-проход непересечения (O(N) по окну ±2 сегмента без операции % в цикле)
+  // Локальный пост-проход непересечения машин по окну ±2 сегмента
   _movedForReindex.length = 0;
-  for (let i = 0; i < carCount; i++) {
-    cars[i]._pairOrder = i;
-  }
+  for (let i = 0; i < carCount; i++) cars[i]._pairOrder = i;
 
   for (let i = 0; i < carCount; i++) {
     const a = cars[i];
@@ -1336,25 +1371,20 @@ export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
 
     for (let offset = -2; offset <= 2; offset++) {
       const segCars = segments[checkIdx].cars;
-      checkIdx++;
-      if (checkIdx >= totalSegs) checkIdx = 0;
-
+      if (++checkIdx >= totalSegs) checkIdx = 0;
       if (segCars.length === 0 || (offset === 0 && segCars.length === 1)) continue;
 
       for (let j = 0; j < segCars.length; j++) {
         const b = segCars[j];
-        if (b._pairOrder <= a._pairOrder) continue;
-        if (a.damagedByPlayer && b.damagedByPlayer) continue;
+        if (b._pairOrder <= a._pairOrder || (a.damagedByPlayer && b.damagedByPlayer)) continue;
 
         const minLat = (a.w + b.w) * 0.54 * ROAD_WIDTH;
         const dx = a.x - b.x;
         const absDx = Math.abs(dx);
         if (absDx >= minLat) continue;
 
-        const bLen = b.lenZ || SEGMENT_LENGTH * 1.3;
-        const bodySpan = (aLen + bLen) * 0.5;
+        const bodySpan = (aLen + (b.lenZ || SEGMENT_LENGTH * 1.3)) * 0.5;
         const minLongitudinalGap = bodySpan + 26;
-
         const dz = getShortestTrackDz(a.z, b.z, trackLength);
         const absDz = Math.abs(dz);
         if (absDz >= minLongitudinalGap) continue;
@@ -1362,22 +1392,32 @@ export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
         const bChanging = Math.abs(b.x - b.targetX) > 3;
         const latOverlap = minLat - absDx;
         const longOverlap = minLongitudinalGap - absDz;
+        const aMovable = !a.damagedByPlayer && a.speed > 8;
+        const bMovable = !b.damagedByPlayer && b.speed > 8;
 
         if ((aChanging || bChanging) && absDz < bodySpan * 0.95) {
           if (aChanging && !a.damagedByPlayer) abortLaneChange(a, lanes, 0.55);
           if (bChanging && !b.damagedByPlayer) abortLaneChange(b, lanes, 0.55);
-          const pushSign = dx >= 0 ? 1 : -1;
-          const halfPush = latOverlap * 0.55;
-          if (!a.damagedByPlayer) a.x = MathUtil.clamp(a.x + pushSign * halfPush, -ROAD_WIDTH * 0.84, ROAD_WIDTH * 0.84);
-          if (!b.damagedByPlayer) b.x = MathUtil.clamp(b.x - pushSign * halfPush, -ROAD_WIDTH * 0.84, ROAD_WIDTH * 0.84);
-        } else if (!aChanging && !bChanging && absDz < bodySpan * 0.72 && latOverlap <= longOverlap * 0.75) {
-          const pushSign = dx >= 0 ? 1 : -1;
-          const halfPush = latOverlap * 0.52;
-          if (!a.damagedByPlayer) {
-            a.x = MathUtil.clamp(a.x + pushSign * halfPush, -ROAD_WIDTH * 0.82, ROAD_WIDTH * 0.82);
+          const sign = dx >= 0 ? 1 : -1;
+          if (aMovable && bMovable) {
+            const push = sign * latOverlap * 0.55;
+            a.x = MathUtil.clamp(a.x + push, -ROAD_WIDTH * 0.84, ROAD_WIDTH * 0.84);
+            b.x = MathUtil.clamp(b.x - push, -ROAD_WIDTH * 0.84, ROAD_WIDTH * 0.84);
+          } else if (aMovable) {
+            a.x = MathUtil.clamp(a.x + sign * latOverlap, -ROAD_WIDTH * 0.84, ROAD_WIDTH * 0.84);
+          } else if (bMovable) {
+            b.x = MathUtil.clamp(b.x - sign * latOverlap, -ROAD_WIDTH * 0.84, ROAD_WIDTH * 0.84);
           }
-          if (!b.damagedByPlayer) {
-            b.x = MathUtil.clamp(b.x - pushSign * halfPush, -ROAD_WIDTH * 0.82, ROAD_WIDTH * 0.82);
+        } else if (!aChanging && !bChanging && absDz < bodySpan * 0.72 && latOverlap <= longOverlap * 0.75) {
+          const sign = dx >= 0 ? 1 : -1;
+          if (aMovable && bMovable) {
+            const push = sign * latOverlap * 0.52;
+            a.x = MathUtil.clamp(a.x + push, -ROAD_WIDTH * 0.82, ROAD_WIDTH * 0.82);
+            b.x = MathUtil.clamp(b.x - push, -ROAD_WIDTH * 0.82, ROAD_WIDTH * 0.82);
+          } else if (aMovable) {
+            a.x = MathUtil.clamp(a.x + sign * latOverlap * 0.9, -ROAD_WIDTH * 0.82, ROAD_WIDTH * 0.82);
+          } else if (bMovable) {
+            b.x = MathUtil.clamp(b.x - sign * latOverlap * 0.9, -ROAD_WIDTH * 0.82, ROAD_WIDTH * 0.82);
           }
         } else if (a.dir === b.dir) {
           const aIsAhead = dz * a.dir < 0;
@@ -1388,19 +1428,17 @@ export function updateTrafficOnly(dt, checkPlayerObstacle = false) {
             trailer.braking = true;
             trailer.brakeHoldTimer = 0.25;
             if (absDz < bodySpan + 12) {
-              trailer.z = (((leader.z - leader.dir * (bodySpan + 14)) % trackLength) + trackLength) % trackLength;
+              trailer.z = MathUtil.wrap(leader.z - leader.dir * (bodySpan + 14), trackLength);
               _movedForReindex.push(trailer);
             }
           }
         } else if (a.damagedByPlayer || b.damagedByPlayer) {
           const activeCar = a.damagedByPlayer ? b : a;
           const wreckedCar = a.damagedByPlayer ? a : b;
-          const pushSign = activeCar.x >= wreckedCar.x ? 1 : -1;
-          activeCar.x = MathUtil.clamp(
-            activeCar.x + pushSign * latOverlap * 0.65,
-            -ROAD_WIDTH * 0.88,
-            ROAD_WIDTH * 0.88
-          );
+          if (activeCar.speed > 8) {
+            const pushSign = activeCar.x >= wreckedCar.x ? 1 : -1;
+            activeCar.x = MathUtil.clamp(activeCar.x + pushSign * latOverlap * 0.65, -ROAD_WIDTH * 0.88, ROAD_WIDTH * 0.88);
+          }
           activeCar.latVel = 0;
         }
       }

@@ -10,6 +10,7 @@ import {
   PLAYER_Z,
   PLAYER_CENTER_OFFSET_Z,
   PLAYER_LEN_Z,
+  PLAYER_WIDTH_NORM,
   MAX_HARDCORE_COLLISIONS
 } from './config.js';
 import { MathUtil, getShortestTrackDz } from './utils.js';
@@ -22,7 +23,6 @@ import {
   MIN_CAR_CAM_Z,
   project,
   resetSynthwaveFxBatches,
-  flushAnamorphicFlares,
   renderSpeedLines
 } from './renderCore.js';
 import {
@@ -50,15 +50,12 @@ import {
 } from './renderProps.js';
 import { renderTrafficCar, renderPlayerCar } from './renderCars.js';
 
-// Кэши разобранных цветов и запечённых offscreen-спрайтов мягких частиц
 const particleColorCache = new Map();
 const softParticleSpriteCache = new Map();
 const SOFT_PARTICLE_TEX_SIZE = 48;
-
-// Постоянный коэффициент начала сухого пляжа слева от трассы (синхронизирован с BEACH_WET_NORM в renderRoad.js)
 const COAST_SOLID_LAND_NORM = 2.45;
 
-// Типы 3D-объектов в единой очереди сортировки переднего плана (от дальних к ближним по camera.z)
+// Типы 3D-объектов в очереди сортировки переднего плана (от дальних к ближним)
 const FG_KIND_PLAYER_CAR = 0;
 const FG_KIND_TRAFFIC_CAR = 1;
 const FG_KIND_GUARDRAIL = 2;
@@ -67,16 +64,17 @@ const FG_KIND_ARCH_FULL = 4;
 const FG_KIND_ARCH_BEAM = 5;
 const FG_KIND_BUILDING_3D = 6;
 
-// Постоянный пул слотов переднего плана (0 аллокаций в куче при обгонах и проезде мимо столбов/арок)
 const _fgItemPool = [];
 const _foregroundItems = [];
 const _segCarsScratch = [];
-// Типизированные буферы обратного прохода полотна (0 аллокаций: 0 — пропуск, 1 — полотно, 2 — откос за перегибом холма)
 const _segDrawKind = new Uint8Array(DRAW_DISTANCE);
 const _segFogAlpha = new Float32Array(DRAW_DISTANCE);
 let _hoodParticlesRendered = false;
+let _sortCamWorldX = 0;
 
-// Переиспользуемый дескриптор для слияния дальних субпиксельных сегментов дороги без аллокаций в куче
+const _playerCamSpan = { minX: 0, maxX: 0, rearZ: 0, frontZ: 0 };
+const _carCamSpan = { minX: 0, maxX: 0, rearZ: 0, frontZ: 0 };
+
 const EMPTY_SKID_MARKS = Object.freeze([]);
 const _mergedRoadSeg = {
   index: 0,
@@ -90,29 +88,15 @@ const _mergedRoadSeg = {
   projectedFrame: -1
 };
 
-/**
- * Выдаёт переиспользуемый слот очереди переднего плана без создания новых объектов
- */
 function pushForegroundItem(kind, sortZ, tieOrder) {
   const idx = _foregroundItems.length;
   let slot = _fgItemPool[idx];
   if (!slot) {
     slot = {
-      kind: 0,
-      sortZ: 0,
-      tieOrder: 0,
-      car: null,
-      carCamZ: 0,
-      isParkedPlayer: false,
-      seg: null,
-      sprite: null,
-      scale: 0,
-      x: 0,
-      y: 0,
-      clip: LOGICAL_HEIGHT,
-      distRatio: 0,
-      isStartFinish: false,
-      drawShadow: false
+      kind: 0, sortZ: 0, tieOrder: 0,
+      car: null, carCamZ: 0, isParkedPlayer: false,
+      seg: null, sprite: null, scale: 0, x: 0, y: 0,
+      clip: LOGICAL_HEIGHT, distRatio: 0, isStartFinish: false, drawShadow: false
     };
     _fgItemPool.push(slot);
   }
@@ -123,79 +107,146 @@ function pushForegroundItem(kind, sortZ, tieOrder) {
   return slot;
 }
 
-// Статичные функции-компараторы (исключают создание стрелочных замыканий на каждом вызове Array.sort)
+/**
+ * Сортирует автомобили на одном сегменте с учётом поперечной разделяющей плоскости от оси камеры:
+ * если машины перекрываются по Z (идут бок о бок), дальняя от камеры по X рисуется первой.
+ */
 function compareSegCarsFarToNear(a, b) {
-  return b._frameCamZ - a._frameCamZ;
+  const dz = b._frameCamZ - a._frameCamZ;
+  const bodySpan = ((a.lenZ || SEGMENT_LENGTH * 1.3) + (b.lenZ || SEGMENT_LENGTH * 1.3)) * 0.42;
+  if (Math.abs(dz) < bodySpan && Math.abs(a.x - b.x) > (a.w + b.w) * 0.40 * ROAD_WIDTH) {
+    const da = Math.abs(a.x - _sortCamWorldX);
+    const db = Math.abs(b.x - _sortCamWorldX);
+    if (Math.abs(db - da) > 8) return db - da;
+  }
+  return dz;
 }
 
 function compareForegroundItemsFarToNear(a, b) {
   const dz = b.sortZ - a.sortZ;
-  if (Math.abs(dz) > 1e-3) return dz;
-  return a.tieOrder - b.tieOrder;
+  return Math.abs(dz) > 1e-3 ? dz : (a.tieOrder - b.tieOrder);
+}
+
+function sampleRoadCamX(worldZ, fallbackCamX) {
+  const seg = findSegment(worldZ);
+  if (!seg || seg.projectedFrame !== state.frameCounter) return fallbackCamX;
+  return MathUtil.lerp(seg.p1.camera.x, seg.p2.camera.x, MathUtil.percentRemaining(worldZ, SEGMENT_LENGTH));
 }
 
 /**
- * Разбор цвета частицы (#hex или rgba) с кэшированием результата для мягких радиальных спрайтов
+ * Вычисляет реальный поперечный интервал [minX, maxX] и продольный интервал [rearZ, frontZ] 3D-кузова
+ * в координатах камеры с учётом кривизны полотна, угла рыскания yaw и ближнего среза MIN_CAR_CAM_Z.
  */
+function computeCarCamXSpan(centerZ, camZ, worldX, wNorm, lenZ, yaw, fallbackCamX, trackLength, out) {
+  const halfLen = lenZ * 0.5;
+  const nearOffset = Math.min(halfLen, Math.max(-halfLen, camZ - MIN_CAR_CAM_Z));
+  const zNear = MathUtil.wrap(centerZ - nearOffset, trackLength);
+  const zFar = MathUtil.wrap(centerZ + halfLen, trackLength);
+
+  const hasYaw = Math.abs(yaw) > 1e-4;
+  const yawCos = hasYaw ? Math.cos(yaw) : 1;
+  const yawSlope = hasYaw ? Math.tan(yaw) : 0;
+
+  const nearCamX = sampleRoadCamX(zNear, fallbackCamX) + (hasYaw ? worldX - nearOffset * yawSlope : worldX);
+  const farCamX = sampleRoadCamX(zFar, fallbackCamX) + (hasYaw ? worldX + halfLen * yawSlope : worldX);
+  const halfBodyW = wNorm * ROAD_WIDTH * 0.462 * yawCos;
+
+  out.minX = Math.min(nearCamX, farCamX) - halfBodyW;
+  out.maxX = Math.max(nearCamX, farCamX) + halfBodyW;
+  out.rearZ = camZ - nearOffset;
+  out.frontZ = camZ + halfLen;
+  return out;
+}
+
+/**
+ * Проверяет наличие строгой вертикальной разделяющей плоскости X в пространстве камеры (камера в X = 0):
+ * - если кузова реально разделены по X (идут борт о борт в соседних рядах), порядок задаёт сторона камеры;
+ * - если кузова перекрываются по X (машина сзади/спереди в той же полосе), действует честная глубина carCamZ.
+ */
+function resolveForegroundCarSortZ(car, carCamZ, hasPlayerRef, playerSortZ, fallbackCamX, trackLength) {
+  if (!hasPlayerRef) return carCamZ;
+
+  const c = computeCarCamXSpan(
+    car.z,
+    carCamZ,
+    car.x,
+    car.w,
+    car.lenZ || SEGMENT_LENGTH * 1.3,
+    car.yaw || 0,
+    fallbackCamX,
+    trackLength,
+    _carCamSpan
+  );
+  const p = _playerCamSpan;
+
+  if (c.frontZ <= p.rearZ + 4 || c.rearZ >= p.frontZ - 4) {
+    return carCamZ;
+  }
+
+  if (c.maxX <= p.minX) {
+    if (0 >= c.maxX) return Math.max(carCamZ, playerSortZ + 1 + (-c.maxX) * 0.001);
+    if (0 <= p.minX) return Math.min(carCamZ, playerSortZ - 1 - c.maxX * 0.001);
+  } else if (c.minX >= p.maxX) {
+    if (0 <= c.minX) return Math.max(carCamZ, playerSortZ + 1 + c.minX * 0.001);
+    if (0 >= p.maxX) return Math.min(carCamZ, playerSortZ - 1 + p.maxX * 0.001);
+  }
+
+  return carCamZ;
+}
+
 function parseParticleColor(color) {
   const cached = particleColorCache.get(color);
   if (cached) return cached;
 
-  let parsed = { r: 220, g: 220, b: 230, a: 0.7, isLuminous: false, spriteKey: '220,220,230,0' };
+  let r = 220, g = 220, b = 230, a = 0.7, isLuminous = false;
   if (typeof color === 'string') {
     if (color.charCodeAt(0) === 35 && color.length === 7) {
       const num = parseInt(color.slice(1), 16);
       if (!Number.isNaN(num)) {
+        r = (num >> 16) & 255;
+        g = (num >> 8) & 255;
+        b = num & 255;
         const lower = color.toLowerCase();
-        const r = (num >> 16) & 255;
-        const g = (num >> 8) & 255;
-        const b = num & 255;
-        const isLuminous = lower === '#ffbe0b' || lower === '#ff7b00';
-        parsed = { r, g, b, a: 1.0, isLuminous, spriteKey: `${r},${g},${b},${isLuminous ? 1 : 0}` };
+        a = 1.0;
+        isLuminous = lower === '#ffbe0b' || lower === '#ff7b00';
       }
-    } else if (color.startsWith('rgba(') || color.startsWith('rgb(')) {
+    } else if (color.startsWith('rgb')) {
       const m = color.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/);
       if (m) {
-        const r = Math.round(Number(m[1]));
-        const g = Math.round(Number(m[2]));
-        const b = Math.round(Number(m[3]));
-        const a = m[4] !== undefined ? Number(m[4]) : 1.0;
-        parsed = { r, g, b, a, isLuminous: false, spriteKey: `${r},${g},${b},0` };
+        r = Math.round(Number(m[1]));
+        g = Math.round(Number(m[2]));
+        b = Math.round(Number(m[3]));
+        a = m[4] !== undefined ? Number(m[4]) : 1.0;
       }
     }
   }
 
-  if (particleColorCache.size >= 256) {
-    particleColorCache.delete(particleColorCache.keys().next().value);
-  }
+  const parsed = { r, g, b, a, isLuminous, spriteKey: `${r},${g},${b},${isLuminous ? 1 : 0}` };
+  if (particleColorCache.size >= 256) particleColorCache.delete(particleColorCache.keys().next().value);
   particleColorCache.set(color, parsed);
   return parsed;
 }
 
-/**
- * Кэшированный offscreen-спрайт мягкой частицы (заменяет сотни вызовов createRadialGradient за кадр)
- */
 function getSoftParticleSprite(c) {
   let sprite = softParticleSpriteCache.get(c.spriteKey);
   if (sprite) return sprite;
 
-  const size = SOFT_PARTICLE_TEX_SIZE;
-  const half = size * 0.5;
-  const off = document.createElement('canvas');
-  off.width = size;
-  off.height = size;
-  const octx = off.getContext('2d');
+  const size = SOFT_PARTICLE_TEX_SIZE, half = size * 0.5;
+  sprite = document.createElement('canvas');
+  sprite.width = size;
+  sprite.height = size;
+  const octx = sprite.getContext('2d');
   if (octx) {
     const grad = octx.createRadialGradient(half, half, half * 0.07, half, half, half);
     if (c.isLuminous) {
-      grad.addColorStop(0.0, 'rgba(255, 253, 232, 0.96)');
+      grad.addColorStop(0.00, 'rgba(255, 253, 232, 0.96)');
       grad.addColorStop(0.32, `rgba(${c.r}, ${c.g}, ${c.b}, 0.72)`);
       grad.addColorStop(0.70, `rgba(${c.r}, ${Math.round(c.g * 0.55)}, 0, 0.22)`);
-      grad.addColorStop(1.0, `rgba(${c.r}, ${Math.round(c.g * 0.4)}, 0, 0.0)`);
+      grad.addColorStop(1.00, `rgba(${c.r}, ${Math.round(c.g * 0.40)}, 0, 0.0)`);
     } else {
-      grad.addColorStop(0.0, `rgba(${c.r}, ${c.g}, ${c.b}, 0.92)`);
+      grad.addColorStop(0.00, `rgba(${c.r}, ${c.g}, ${c.b}, 0.92)`);
       grad.addColorStop(0.45, `rgba(${c.r}, ${c.g}, ${c.b}, 0.46)`);
-      grad.addColorStop(1.0, `rgba(${c.r}, ${c.g}, ${c.b}, 0.0)`);
+      grad.addColorStop(1.00, `rgba(${c.r}, ${c.g}, ${c.b}, 0.0)`);
     }
     octx.fillStyle = grad;
     octx.beginPath();
@@ -203,18 +254,11 @@ function getSoftParticleSprite(c) {
     octx.fill();
   }
 
-  if (softParticleSpriteCache.size >= 64) {
-    softParticleSpriteCache.delete(softParticleSpriteCache.keys().next().value);
-  }
-  softParticleSpriteCache.set(c.spriteKey, off);
-  return off;
+  if (softParticleSpriteCache.size >= 64) softParticleSpriteCache.delete(softParticleSpriteCache.keys().next().value);
+  softParticleSpriteCache.set(c.spriteKey, sprite);
+  return sprite;
 }
 
-/**
- * Отрисовка системы частиц с фильтрацией по 3D-слою ('hood' | 'foreground' | 'all').
- * Клубы дыма всегда круглые и объединяются в пакетные пути по цвету и квантованной прозрачности
- * (в 4–8 раз меньше вызовов ctx.fill() без деградации в квадраты).
- */
 function renderParticles(ctx, layerMode = 'all') {
   if (!state.settings.particlesEnabled) return;
   const particles = state.particles;
@@ -225,13 +269,11 @@ function renderParticles(ctx, layerMode = 'all') {
   const skipHood = layerMode === 'foreground';
   const LOGICAL_WIDTH = state.logicalWidth;
   const isLowTier = getActiveRenderProfile().tier === 'low';
-  const isSoftLight = state.settings.lightStyle === 'soft';
-
   const prevAlpha = ctx.globalAlpha;
   const prevComp = ctx.globalCompositeOperation;
-  let activeComposite = prevComp;
+  let activeComp = prevComp;
 
-  if (isSoftLight) {
+  if (state.settings.lightStyle === 'soft') {
     for (let i = 0; i < count; i++) {
       const p = particles[i];
       const isHood = Boolean(p.isHood);
@@ -241,28 +283,19 @@ function renderParticles(ctx, layerMode = 'all') {
       if (alpha <= 0.01) continue;
 
       const c = parseParticleColor(p.color);
-      const r = c.isLuminous
-        ? Math.max(2.5, p.size * 2.1)
-        : Math.max(2.5, p.size * (p.expandRate > 0 ? 1.5 : 1.3));
+      const r = Math.max(2.5, p.size * (c.isLuminous ? 2.1 : (p.expandRate > 0 ? 1.5 : 1.3)));
+      if (p.x + r < -16 || p.x - r > LOGICAL_WIDTH + 16 || p.y + r < -16 || p.y - r > LOGICAL_HEIGHT + 16) continue;
 
-      if (p.x + r < -16 || p.x - r > LOGICAL_WIDTH + 16 || p.y + r < -16 || p.y - r > LOGICAL_HEIGHT + 16) {
-        continue;
+      const targetComp = (!isLowTier && c.isLuminous) ? 'screen' : 'source-over';
+      if (targetComp !== activeComp) {
+        ctx.globalCompositeOperation = targetComp;
+        activeComp = targetComp;
       }
-
-      const targetComposite = (!isLowTier && c.isLuminous) ? 'screen' : 'source-over';
-      if (targetComposite !== activeComposite) {
-        ctx.globalCompositeOperation = targetComposite;
-        activeComposite = targetComposite;
-      }
-
       ctx.globalAlpha = prevAlpha * (c.isLuminous ? alpha : c.a * alpha);
       ctx.drawImage(getSoftParticleSprite(c), p.x - r, p.y - r, r * 2, r * 2);
     }
   } else {
-    let lastColor = '';
-    let lastAlpha = -1;
-    let batchOpen = false;
-
+    let lastColor = '', lastAlpha = -1, batchOpen = false;
     for (let i = 0; i < count; i++) {
       const p = particles[i];
       const isHood = Boolean(p.isHood);
@@ -272,56 +305,33 @@ function renderParticles(ctx, layerMode = 'all') {
       if (rawAlpha <= 0.02) continue;
 
       const r = p.size;
-      if (p.x + r < -16 || p.x - r > LOGICAL_WIDTH + 16 || p.y + r < -16 || p.y - r > LOGICAL_HEIGHT + 16) {
-        continue;
-      }
+      if (p.x + r < -16 || p.x - r > LOGICAL_WIDTH + 16 || p.y + r < -16 || p.y - r > LOGICAL_HEIGHT + 16) continue;
 
       const qAlpha = Math.round(rawAlpha * 20) * 0.05;
       if (qAlpha !== lastAlpha || p.color !== lastColor) {
-        if (batchOpen) {
-          ctx.fill();
-        }
+        if (batchOpen) ctx.fill();
         ctx.beginPath();
         batchOpen = true;
-        if (qAlpha !== lastAlpha) {
-          ctx.globalAlpha = prevAlpha * qAlpha;
-          lastAlpha = qAlpha;
-        }
-        if (p.color !== lastColor) {
-          ctx.fillStyle = p.color;
-          lastColor = p.color;
-        }
+        if (qAlpha !== lastAlpha) { ctx.globalAlpha = prevAlpha * qAlpha; lastAlpha = qAlpha; }
+        if (p.color !== lastColor) { ctx.fillStyle = p.color; lastColor = p.color; }
       }
-
-      if (r <= 2.2) {
-        ctx.rect(p.x - r, p.y - r, r * 2, r * 2);
-      } else {
-        ctx.moveTo(p.x + r, p.y);
-        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
-      }
+      if (r <= 2.2) ctx.rect(p.x - r, p.y - r, r * 2, r * 2);
+      else { ctx.moveTo(p.x + r, p.y); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); }
     }
-
-    if (batchOpen) {
-      ctx.fill();
-    }
+    if (batchOpen) ctx.fill();
   }
 
   ctx.globalAlpha = prevAlpha;
-  if (activeComposite !== prevComp) {
-    ctx.globalCompositeOperation = prevComp;
-  }
+  if (activeComp !== prevComp) ctx.globalCompositeOperation = prevComp;
 }
 
-/**
- * Статичный колбэк отрисовки слоя дыма и искр капота внутри 3D-прохода машины игрока (0 замыканий в кадре)
- */
 function renderHoodParticlesLayer(ctx) {
   _hoodParticlesRendered = true;
   renderParticles(ctx, 'hood');
 }
 
 /**
- * Главный конвейер отрисовки кадра 3D-сцены, эффектов Synthwave и HUD
+ * Главный конвейер отрисовки кадра 3D-сцены, световых спецэффектов и слоя HUD.
  */
 export function renderFrame(ctx) {
   const frameId = ++state.frameCounter;
@@ -332,7 +342,6 @@ export function renderFrame(ctx) {
   const segments = state.segments;
   const trackLength = state.trackLength;
 
-  // Синхронизируем масштабный трансформ логического пространства (logicalWidth × 540) с физическим буфером канваса
   const canvasEl = ctx.canvas;
   const scaleX = canvasEl && LOGICAL_WIDTH > 0 ? canvasEl.width / LOGICAL_WIDTH : 1;
   const scaleY = canvasEl && LOGICAL_HEIGHT > 0 ? canvasEl.height / LOGICAL_HEIGHT : 1;
@@ -368,29 +377,22 @@ export function renderFrame(ctx) {
   const basePercent = MathUtil.percentRemaining(state.position, SEGMENT_LENGTH);
   const playerFocusZ = state.position + PLAYER_Z + PLAYER_CENTER_OFFSET_Z;
   const playerSegment = findSegment(playerFocusZ);
-  const playerPercent = MathUtil.percentRemaining(playerFocusZ, SEGMENT_LENGTH);
   const playerY = playerSegment
-    ? MathUtil.lerp(playerSegment.p1.world.y, playerSegment.p2.world.y, playerPercent)
+    ? MathUtil.lerp(playerSegment.p1.world.y, playerSegment.p2.world.y, MathUtil.percentRemaining(playerFocusZ, SEGMENT_LENGTH))
     : 0;
 
   const effectiveCamXNorm = state.playerX - state.cameraLagX;
   const effectiveCamWorldX = effectiveCamXNorm * ROAD_WIDTH;
+  _sortCamWorldX = effectiveCamWorldX;
   const cameraWorldY = playerY + CAMERA_HEIGHT;
 
-  // Запас +18px снизу гарантирует закрытие нижних углов экрана при максимальном угле крена камеры
   let maxY = LOGICAL_HEIGHT + 18 + Math.max(0, state.cameraPitch);
-
-  // C1-непрерывный квадратичный интеграл кривизны от точной позиции камеры внутри baseSegment
   let x = 0.5 * baseSegment.curve * basePercent * basePercent;
   let dx = -(baseSegment.curve * basePercent);
-
   let farthestProjectedSeg = null;
 
-  // Геометрические границы видимого окна океана (вычисляются в ходе проекции ДО отрисовки фона):
-  // исключают заливку воды под той частью экрана, которая на 100% закрыта пляжем, дорогой и обочиной.
   const rollMarginX = hasRollTransform ? 48 : 0;
   const rollBottomPad = hasRollTransform ? 84 : 24;
-  const leftCheckEdge = -46;
   const rightScreenEdge = LOGICAL_WIDTH + rollMarginX;
   const horizonY = LOGICAL_HEIGHT * 0.50 + state.cameraPitch;
   let oceanMaxX = isCircuit ? -rollMarginX : -Infinity;
@@ -398,37 +400,14 @@ export function renderFrame(ctx) {
   let trackingBottomCover = !isCircuit;
   let hasBottomAnchor = false;
 
-  // 1а. Прямой проход (чистая математика проекции вершин без обращений к ctx):
-  // рассчитывает экранные координаты, линию отсечения холмов (seg.clip) и точную видимую область океана
+  // 1а. Прямой проход проекции вершин, расчёта линии отсечения холмов и видимого окна океана
   for (let n = 0; n < drawDist; n++) {
-    const segIndex = (baseIdx + n) % totalSegs;
-    const seg = segments[segIndex];
-    const looped = seg.index < baseIdx;
-    const camZ = state.position - (looped ? trackLength : 0);
+    const seg = segments[(baseIdx + n) % totalSegs];
+    const camZ = state.position - (seg.index < baseIdx ? trackLength : 0);
     const stepX = dx + 0.5 * seg.curve;
 
-    project(
-      seg.p1,
-      effectiveCamWorldX - x,
-      cameraWorldY,
-      camZ,
-      state.activeCameraDepth,
-      LOGICAL_WIDTH,
-      LOGICAL_HEIGHT,
-      ROAD_WIDTH,
-      state.cameraPitch
-    );
-    project(
-      seg.p2,
-      effectiveCamWorldX - x - stepX,
-      cameraWorldY,
-      camZ,
-      state.activeCameraDepth,
-      LOGICAL_WIDTH,
-      LOGICAL_HEIGHT,
-      ROAD_WIDTH,
-      state.cameraPitch
-    );
+    project(seg.p1, effectiveCamWorldX - x, cameraWorldY, camZ, state.activeCameraDepth, LOGICAL_WIDTH, LOGICAL_HEIGHT, ROAD_WIDTH, state.cameraPitch);
+    project(seg.p2, effectiveCamWorldX - x - stepX, cameraWorldY, camZ, state.activeCameraDepth, LOGICAL_WIDTH, LOGICAL_HEIGHT, ROAD_WIDTH, state.cameraPitch);
 
     x += stepX;
     dx += seg.curve;
@@ -443,104 +422,75 @@ export function renderFrame(ctx) {
       seg.projectedFrame = frameId;
       farthestProjectedSeg = seg;
     }
-
-    if (seg.p1.camera.z <= state.activeCameraDepth) {
-      continue;
-    }
+    if (seg.p1.camera.z <= state.activeCameraDepth) continue;
 
     let drawKind = 0;
-    if (seg.p2.screen.y >= seg.p1.screen.y) {
+    const p1 = seg.p1.screen, p2 = seg.p2.screen;
+    if (p2.y >= p1.y) {
       if (
         !isCircuit &&
         seg.p2.camera.z > state.activeCameraDepth &&
-        seg.p1.screen.y < LOGICAL_HEIGHT + 24 &&
-        (!isLowTier || seg.p1.screen.w >= 3.0) &&
-        Math.max(seg.p1.screen.x - seg.p1.screen.w * 1.14, seg.p2.screen.x - seg.p2.screen.w * 1.14) > -48
+        p1.y < LOGICAL_HEIGHT + 24 &&
+        (!isLowTier || p1.w >= 3.0) &&
+        Math.max(p1.x - p1.w * 1.14, p2.x - p2.w * 1.14) > -48
       ) {
         drawKind = 2;
       }
-    } else if (seg.p2.screen.y >= maxY) {
+    } else if (p2.y >= maxY) {
       if (
         !isCircuit &&
-        seg.p2.screen.y < LOGICAL_HEIGHT + 24 &&
-        (!isLowTier || seg.p1.screen.w >= 3.0) &&
-        Math.max(seg.p1.screen.x - seg.p1.screen.w * 1.14, seg.p2.screen.x - seg.p2.screen.w * 1.14) > -48
+        p2.y < LOGICAL_HEIGHT + 24 &&
+        (!isLowTier || p1.w >= 3.0) &&
+        Math.max(p1.x - p1.w * 1.14, p2.x - p2.w * 1.14) > -48
       ) {
         drawKind = 2;
       }
     } else {
       drawKind = 1;
-      maxY = seg.p2.screen.y;
+      maxY = p2.y;
     }
-
     _segDrawKind[n] = drawKind;
 
-    // Отслеживаем непрерывное полноширинное покрытие нижней части экрана сушей и правую границу видимой воды
     if (!isCircuit) {
-      const wetX1 = seg.p1.screen.x - seg.p1.screen.w * COAST_SOLID_LAND_NORM;
-      const wetX2 = seg.p2.screen.x - seg.p2.screen.w * COAST_SOLID_LAND_NORM;
+      const wetX1 = p1.x - p1.w * COAST_SOLID_LAND_NORM;
+      const wetX2 = p2.x - p2.w * COAST_SOLID_LAND_NORM;
 
       if (trackingBottomCover) {
-        if (
-          drawKind === 1 &&
-          (!hasBottomAnchor ? seg.p1.screen.y >= LOGICAL_HEIGHT + (hasRollTransform ? 48 : 8) : true) &&
-          wetX1 <= leftCheckEdge &&
-          wetX2 <= leftCheckEdge
-        ) {
+        if (drawKind === 1 && (!hasBottomAnchor ? p1.y >= LOGICAL_HEIGHT + (hasRollTransform ? 48 : 8) : true) && wetX1 <= -46 && wetX2 <= -46) {
           hasBottomAnchor = true;
-          fullLandCoverTopY = seg.p2.screen.y;
+          fullLandCoverTopY = p2.y;
         } else {
           trackingBottomCover = false;
         }
       }
-
       if (!trackingBottomCover) {
         if (drawKind !== 0) {
-          const maxSegWetX = wetX1 > wetX2 ? wetX1 : wetX2;
-          if (maxSegWetX > oceanMaxX) oceanMaxX = maxSegWetX;
-        } else if (isLowTier && seg.p2.camera.z > state.activeCameraDepth && seg.p1.screen.w < 3.0 && seg.p1.screen.y > horizonY) {
-          // Учитываем мелкие (< 3px) дальние обратные склоны, пропущенные на профиле Low
-          const maxRoadX = seg.p1.screen.x > seg.p2.screen.x ? seg.p1.screen.x : seg.p2.screen.x;
-          if (maxRoadX > oceanMaxX) oceanMaxX = maxRoadX;
+          oceanMaxX = Math.max(oceanMaxX, wetX1, wetX2);
+        } else if (isLowTier && seg.p2.camera.z > state.activeCameraDepth && p1.w < 3.0 && p1.y > horizonY) {
+          oceanMaxX = Math.max(oceanMaxX, p1.x, p2.x);
         }
       }
     }
   }
 
-  // Учитываем кромку замыкающего мыса у самого горизонта для точной правой границы воды
   let oceanMaxY = LOGICAL_HEIGHT + rollBottomPad;
   if (!isCircuit) {
     if (!farthestProjectedSeg || farthestProjectedSeg.p2.camera.z <= state.activeCameraDepth) {
       oceanMaxX = rightScreenEdge;
     } else {
       const fp2 = farthestProjectedSeg.p2;
-      const seaLevelY = getTrackSeaLevelY();
-      const elev2 = Math.max(0, fp2.world.y - seaLevelY);
-      const slopeOut2 = Math.min(2.1, Math.max(0, elev2 - 180) * 0.00055);
-      const shoreX2 = fp2.screen.x - fp2.screen.w * (OCEAN_SHORE_NORM + slopeOut2);
-      const dxSeg = MathUtil.clamp((fp2.screen.x - farthestProjectedSeg.p1.screen.x) * 6, -90, 90);
-      const horizonShoreX = MathUtil.clamp(shoreX2 + dxSeg, -48, LOGICAL_WIDTH + 48);
-      const closureMaxX = shoreX2 > horizonShoreX ? shoreX2 : horizonShoreX;
-      if (closureMaxX > oceanMaxX) oceanMaxX = closureMaxX;
-
-      if (hasBottomAnchor) {
-        oceanMaxY = Math.min(oceanMaxY, fullLandCoverTopY + 6);
-      }
-      oceanMaxX = Math.min(rightScreenEdge, oceanMaxX + 6);
+      const elev2 = Math.max(0, fp2.world.y - getTrackSeaLevelY());
+      const shoreX2 = fp2.screen.x - fp2.screen.w * (OCEAN_SHORE_NORM + Math.min(2.1, Math.max(0, elev2 - 180) * 0.00055));
+      const horizonShoreX = MathUtil.clamp(shoreX2 + MathUtil.clamp((fp2.screen.x - farthestProjectedSeg.p1.screen.x) * 6, -90, 90), -48, LOGICAL_WIDTH + 48);
+      oceanMaxX = Math.min(rightScreenEdge, Math.max(oceanMaxX, shoreX2, horizonShoreX) + 6);
+      if (hasBottomAnchor) oceanMaxY = Math.min(oceanMaxY, fullLandCoverTopY + 6);
     }
   }
 
-  // 1а-фон. Отрисовка неба, гор и усечённой по видимому окну [oceanMaxX × oceanMaxY] глади океана
   renderBackground(ctx, cameraWorldY, oceanMaxX, oceanMaxY);
+  if (!isCircuit && farthestProjectedSeg) renderHorizonCoastClosure(ctx, farthestProjectedSeg);
 
-  // 1а-бис. Смыкание дальней береговой линии от границы drawDist до линии горизонта
-  if (!isCircuit && farthestProjectedSeg) {
-    renderHorizonCoastClosure(ctx, farthestProjectedSeg);
-  }
-
-  // 1б. Обратный проход художника (от горизонта к камере):
-  // - у самого горизонта объединяет субпиксельные срезы в 1 четырёхугольник (_mergedRoadSeg),
-  // - на всей остальной трассе группирует одноцветные полосы по RUMBLE_LENGTH в renderRoadSpanBatch (в 3–5× меньше draw calls).
+  // 1б. Обратный проход дорожного полотна (слияние субпиксельных срезов у горизонта + батчинг полос)
   const mergeMinSlicePx = profile.roadMergeMinSlicePx || 0;
   const mergeMaxSpan = isLowTier ? 4 : (profile.tier === 'medium' ? 3 : 2);
   const colorFreeMergeN = Math.max(24, Math.floor(drawDist * 0.58));
@@ -555,37 +505,24 @@ export function renderFrame(ctx) {
       renderCoastalBackface(ctx, farSeg, n, _segFogAlpha[n]);
       continue;
     }
-
     if (farSeg.isStartFinish || farSeg.isCheckpoint) {
       renderSegment(ctx, farSeg, n, _segFogAlpha[n]);
       continue;
     }
 
-    // Сверхдальняя зона у горизонта: слияние субпиксельных срезов в одиночную трапецию поверх чередования полос
-    if (
-      mergeMinSlicePx > 0 &&
-      n >= colorFreeMergeN &&
-      farSeg.skidMarks.length === 0 &&
-      (farSeg.p1.screen.y - farSeg.p2.screen.y) < mergeMinSlicePx
-    ) {
-      let nearN = n;
-      let nearSeg = farSeg;
-      const farTopY = farSeg.p2.screen.y;
-      const maxMergedH = mergeMinSlicePx * 2.4;
-
+    if (mergeMinSlicePx > 0 && n >= colorFreeMergeN && farSeg.skidMarks.length === 0 && (farSeg.p1.screen.y - farSeg.p2.screen.y) < mergeMinSlicePx) {
+      let nearN = n, nearSeg = farSeg;
+      const farTopY = farSeg.p2.screen.y, maxMergedH = mergeMinSlicePx * 2.4;
       for (let span = 1; span < mergeMaxSpan; span++) {
         const candN = n - span;
         if (candN < colorFreeMergeN || _segDrawKind[candN] !== 1) break;
         const candSeg = segments[(baseIdx + candN) % totalSegs];
-        if (candSeg.isStartFinish || candSeg.isCheckpoint || candSeg.skidMarks.length > 0) break;
-        if (Math.abs(candSeg.curve - farSeg.curve) > 1.8) break;
+        if (candSeg.isStartFinish || candSeg.isCheckpoint || candSeg.skidMarks.length > 0 || Math.abs(candSeg.curve - farSeg.curve) > 1.8) break;
         const mergedH = candSeg.p1.screen.y - farTopY;
         if (mergedH <= 0 || mergedH > maxMergedH) break;
-
         nearN = candN;
         nearSeg = candSeg;
       }
-
       if (nearN !== n) {
         _mergedRoadSeg.index = nearSeg.index;
         _mergedRoadSeg.p1 = nearSeg.p1;
@@ -599,18 +536,15 @@ export function renderFrame(ctx) {
       }
     }
 
-    // Межсегментный криволинейный батчинг одноцветных полос полотна (на Ultra отключён ради 100% посегментного шейдинга)
     const maxBatchSpan = isUltra ? 1 : (n > fogZoneStartN ? 3 : MAX_ROAD_BATCH_SEGS);
     let nearN = n;
     for (let span = 1; span < maxBatchSpan; span++) {
       const candN = n - span;
       if (candN < 0 || _segDrawKind[candN] !== 1) break;
       const candSeg = segments[(baseIdx + candN) % totalSegs];
-      if (candSeg.isStartFinish || candSeg.isCheckpoint) break;
-      if (candSeg.color !== farSeg.color) break;
+      if (candSeg.isStartFinish || candSeg.isCheckpoint || candSeg.color !== farSeg.color) break;
       nearN = candN;
     }
-
     if (nearN < n) {
       renderRoadSpanBatch(ctx, segments, baseIdx, nearN, n, _segFogAlpha);
       n = nearN;
@@ -619,67 +553,78 @@ export function renderFrame(ctx) {
     }
   }
 
-  // 1в. Слой поверхности мира: перспективная неоновая сетка на обочине, свет фар и отражения на мокром асфальте
-  if (profile.enableNeonGrid) {
-    renderNeonGroundGrid(ctx, baseSegment);
-  }
+  // 1в. Сетка на обочине, свет фар игрока, отражения на мокром асфальте и 2-й план высоток города
+  if (profile.enableNeonGrid) renderNeonGroundGrid(ctx, baseSegment);
   renderRoadHeadlights(ctx);
   renderWetRoadReflections(ctx, baseSegment);
 
-  // 1г. Второй слой городской застройки в кольцевом режиме (спрайтовые небоскрёбы позади 3D-домов)
   if (isCircuit) {
     const bgMaxN = isLowTier ? Math.min(drawDist - 1, Math.round(drawDist * 0.58)) : (drawDist - 1);
     const bgMinRoadW = isLowTier ? 5.8 : 1.5;
-
     for (let n = bgMaxN; n >= 0; n--) {
       const seg = segments[(baseIdx + n) % totalSegs];
-      if (seg.sprites.length === 0) continue;
-      if (seg.p1.camera.z <= MIN_SPRITE_CAM_Z || seg.p1.screen.w < bgMinRoadW) continue;
-
-      const spriteScale = seg.p1.screen.scale;
-      const spriteBaseX = seg.p1.screen.x;
-      const spriteY = seg.p1.screen.y;
+      if (seg.sprites.length === 0 || seg.p1.camera.z <= MIN_SPRITE_CAM_Z || seg.p1.screen.w < bgMinRoadW) continue;
+      const scale = seg.p1.screen.scale, baseX = seg.p1.screen.x, sy = seg.p1.screen.y;
       const distRatio = Math.max(0, n - basePercent) * invDrawDist;
-
       for (let i = 0; i < seg.sprites.length; i++) {
         const sp = seg.sprites[i];
-        if (sp.type !== 'city_building_bg') continue;
-        const spriteX = spriteBaseX + (spriteScale * sp.offset * ROAD_WIDTH * PROJ_HALF_WIDTH);
-        renderSprite(ctx, sp, spriteScale, spriteX, spriteY, seg.clip, distRatio, false);
+        if (sp.type === 'city_building_bg') {
+          renderSprite(ctx, sp, scale, baseX + scale * sp.offset * ROAD_WIDTH * PROJ_HALF_WIDTH, sy, seg.clip, distRatio, false);
+        }
       }
     }
   }
 
-  const isTotalWreckGameOver =
-    state.gameState === STATE.GAMEOVER &&
-    state.gameMode !== 'circuit' &&
-    state.visualDamage >= MAX_HARDCORE_COLLISIONS;
+  const isTotalWreckGameOver = state.gameState === STATE.GAMEOVER && !isCircuit && state.visualDamage >= MAX_HARDCORE_COLLISIONS;
   const isDetachedGameOverCar = state.gameState === STATE.GAMEOVER && !isTotalWreckGameOver;
-
   const activePlayerCenterZ = PLAYER_Z + PLAYER_CENTER_OFFSET_Z;
   const playerRearCamZ = activePlayerCenterZ - PLAYER_LEN_Z * 0.5;
 
-  let parkedPlayerCamZ = 0;
-  let hasParkedPlayerInScene = false;
+  let parkedPlayerCamZ = 0, hasParkedPlayerInScene = false;
   if (isDetachedGameOverCar && !state.playerCarPassedByCamera) {
     parkedPlayerCamZ = getShortestTrackDz(state.position, state.stoppedPlayerZ, trackLength);
-    if (parkedPlayerCamZ + PLAYER_LEN_Z * 0.5 <= MIN_CAR_CAM_Z) {
-      state.playerCarPassedByCamera = true;
-    } else {
-      hasParkedPlayerInScene = true;
-    }
+    if (parkedPlayerCamZ + PLAYER_LEN_Z * 0.5 <= MIN_CAR_CAM_Z) state.playerCarPassedByCamera = true;
+    else hasParkedPlayerInScene = true;
   }
 
   const foregroundThresholdZ = hasParkedPlayerInScene
-    ? Math.max(activePlayerCenterZ, parkedPlayerCamZ)
+    ? Math.max(activePlayerCenterZ, parkedPlayerCamZ + PLAYER_LEN_Z)
     : activePlayerCenterZ;
+
+  const hasPlayerRef = !isDetachedGameOverCar || hasParkedPlayerInScene;
+  const playerRefSortZ = isDetachedGameOverCar ? parkedPlayerCamZ : activePlayerCenterZ;
+  if (!isDetachedGameOverCar) {
+    const playerYaw = MathUtil.clamp(state.steerVisual * 0.22 + state.playerVX * 0.14, -0.34, 0.34);
+    computeCarCamXSpan(
+      playerFocusZ,
+      activePlayerCenterZ,
+      state.playerX * ROAD_WIDTH,
+      PLAYER_WIDTH_NORM,
+      PLAYER_LEN_Z,
+      playerYaw,
+      -effectiveCamWorldX,
+      trackLength,
+      _playerCamSpan
+    );
+  } else if (hasParkedPlayerInScene) {
+    computeCarCamXSpan(
+      state.stoppedPlayerZ,
+      parkedPlayerCamZ,
+      state.stoppedPlayerX * ROAD_WIDTH,
+      PLAYER_WIDTH_NORM,
+      PLAYER_LEN_Z,
+      state.stoppedPlayerYaw,
+      -effectiveCamWorldX,
+      trackLength,
+      _playerCamSpan
+    );
+  }
 
   _foregroundItems.length = 0;
 
-  // 2. Обратный проход 3D-объектов (от горизонта к камере)
+  // 2. Обратный проход 3D-объектов (от горизонта к ближней зоне игрока)
   for (let n = drawDist - 1; n >= 0; n--) {
-    const segIndex = (baseIdx + n) % totalSegs;
-    const seg = segments[segIndex];
+    const seg = segments[(baseIdx + n) % totalSegs];
     const hasSprites = seg.sprites.length > 0;
     const hasCars = seg.cars.length > 0;
     const hasRails = isCircuit && (seg.guardrailLeft || seg.guardrailRight);
@@ -688,7 +633,6 @@ export function renderFrame(ctx) {
     const segCamZ = seg.p1.camera.z;
     const distRatio = Math.max(0, n - basePercent) * invDrawDist;
 
-    // 2.0 Первый слой городской застройки: объёмные 3D-дома
     if (isCircuit && hasSprites && segCamZ > MIN_SAMPLE_CAM_Z) {
       for (let i = 0; i < seg.sprites.length; i++) {
         const sp = seg.sprites[i];
@@ -704,7 +648,6 @@ export function renderFrame(ctx) {
       }
     }
 
-    // 2а. Отбойники сегмента
     if (hasRails && segCamZ > MIN_GUARDRAIL_CAM_Z) {
       const isEntirelyInFrontOfPlayer = !isDetachedGameOverCar && seg.p2.camera.z <= playerRearCamZ - 40;
       const isCrossingCameraToPlayer =
@@ -723,32 +666,24 @@ export function renderFrame(ctx) {
       }
     }
 
-    // 2б. Машины сегмента
     if (hasCars) {
       let segCars = seg.cars;
       const carCount = segCars.length;
-
       for (let i = 0; i < carCount; i++) {
-        const c = segCars[i];
-        c._frameCamZ = getShortestTrackDz(state.position, c.z, trackLength);
+        segCars[i]._frameCamZ = getShortestTrackDz(state.position, segCars[i].z, trackLength);
       }
-
-      if (carCount === 2) {
-        const c0 = segCars[0];
-        const c1 = segCars[1];
-        _segCarsScratch.length = 2;
-        if (c0._frameCamZ >= c1._frameCamZ) {
-          _segCarsScratch[0] = c0;
-          _segCarsScratch[1] = c1;
-        } else {
-          _segCarsScratch[0] = c1;
-          _segCarsScratch[1] = c0;
-        }
-        segCars = _segCarsScratch;
-      } else if (carCount > 2) {
+      if (carCount > 1) {
         _segCarsScratch.length = 0;
         for (let i = 0; i < carCount; i++) _segCarsScratch.push(segCars[i]);
-        _segCarsScratch.sort(compareSegCarsFarToNear);
+        if (carCount === 2) {
+          if (compareSegCarsFarToNear(_segCarsScratch[0], _segCarsScratch[1]) > 0) {
+            const tmp = _segCarsScratch[0];
+            _segCarsScratch[0] = _segCarsScratch[1];
+            _segCarsScratch[1] = tmp;
+          }
+        } else {
+          _segCarsScratch.sort(compareSegCarsFarToNear);
+        }
         segCars = _segCarsScratch;
       }
 
@@ -762,7 +697,15 @@ export function renderFrame(ctx) {
         if (carCamZ + halfCarLen <= MIN_CAR_CAM_Z) continue;
 
         if (carCamZ < foregroundThresholdZ) {
-          const item = pushForegroundItem(FG_KIND_TRAFFIC_CAR, carCamZ, 0);
+          const sortZ = resolveForegroundCarSortZ(
+            car,
+            carCamZ,
+            hasPlayerRef,
+            playerRefSortZ,
+            -effectiveCamWorldX,
+            trackLength
+          );
+          const item = pushForegroundItem(FG_KIND_TRAFFIC_CAR, sortZ, 0);
           item.car = car;
           item.carCamZ = carCamZ;
         } else {
@@ -771,62 +714,40 @@ export function renderFrame(ctx) {
       }
     }
 
-    // 2в. Придорожные статические объекты и арки
     if (hasSprites && segCamZ > MIN_SPRITE_CAM_Z) {
-      const spriteScale = seg.p1.screen.scale;
-      const spriteBaseX = seg.p1.screen.x;
-      const spriteY = seg.p1.screen.y;
-      const spriteCount = seg.sprites.length;
+      const spriteScale = seg.p1.screen.scale, spriteBaseX = seg.p1.screen.x, spriteY = seg.p1.screen.y;
+      const inForeground = segCamZ < foregroundThresholdZ;
 
-      if (segCamZ < foregroundThresholdZ) {
-        for (let i = 0; i < spriteCount; i++) {
-          const sp = seg.sprites[i];
-          if (sp.type === 'city_building_3d' || sp.type === 'city_building_bg') continue;
-          const spriteX = spriteBaseX + (spriteScale * sp.offset * ROAD_WIDTH * PROJ_HALF_WIDTH);
-          const isArch = sp.type === 'start_arch' || sp.type === 'checkpoint_arch';
+      for (let i = 0; i < seg.sprites.length; i++) {
+        const sp = seg.sprites[i];
+        if (sp.type === 'city_building_3d' || sp.type === 'city_building_bg') continue;
+        const spriteX = spriteBaseX + spriteScale * sp.offset * ROAD_WIDTH * PROJ_HALF_WIDTH;
+        const isArch = sp.type === 'start_arch' || sp.type === 'checkpoint_arch';
+        const isStartFinish = sp.type === 'start_arch';
 
-          if (!isLowTier) {
-            renderSpriteGroundShadow(ctx, sp, spriteScale, spriteX, spriteY, seg.clip);
-          }
-
-          const item = pushForegroundItem(
-            isArch ? FG_KIND_ARCH_FULL : FG_KIND_SPRITE,
-            segCamZ,
-            isArch ? 3 : 2
-          );
+        if (inForeground) {
+          if (!isLowTier) renderSpriteGroundShadow(ctx, sp, spriteScale, spriteX, spriteY, seg.clip);
+          const item = pushForegroundItem(isArch ? FG_KIND_ARCH_FULL : FG_KIND_SPRITE, segCamZ, isArch ? 3 : 2);
           item.sprite = sp;
           item.scale = spriteScale;
           item.x = spriteX;
           item.y = spriteY;
           item.clip = seg.clip;
           item.distRatio = distRatio;
-          item.isStartFinish = sp.type === 'start_arch';
-        }
-      } else {
-        for (let i = 0; i < spriteCount; i++) {
-          const sp = seg.sprites[i];
-          if (sp.type === 'city_building_3d' || sp.type === 'city_building_bg') continue;
-
-          const spriteX = spriteBaseX + (spriteScale * sp.offset * ROAD_WIDTH * PROJ_HALF_WIDTH);
-          const isArch = sp.type === 'start_arch' || sp.type === 'checkpoint_arch';
-
+          item.isStartFinish = isStartFinish;
+        } else {
           renderSprite(ctx, sp, spriteScale, spriteX, spriteY, seg.clip, distRatio, !isLowTier);
-
           if (isArch) {
             if (segCamZ < foregroundThresholdZ + 220) {
-              const item = pushForegroundItem(
-                FG_KIND_ARCH_BEAM,
-                Math.min(segCamZ, activePlayerCenterZ - 0.5),
-                3
-              );
+              const item = pushForegroundItem(FG_KIND_ARCH_BEAM, Math.min(segCamZ, activePlayerCenterZ - 0.5), 3);
               item.scale = spriteScale;
               item.x = spriteX;
               item.y = spriteY;
               item.clip = seg.clip;
               item.distRatio = distRatio;
-              item.isStartFinish = sp.type === 'start_arch';
+              item.isStartFinish = isStartFinish;
             } else {
-              renderOverheadArchBeam(ctx, spriteScale, spriteX, spriteY, seg.clip, sp.type === 'start_arch', distRatio);
+              renderOverheadArchBeam(ctx, spriteScale, spriteX, spriteY, seg.clip, isStartFinish, distRatio);
             }
           }
         }
@@ -834,7 +755,7 @@ export function renderFrame(ctx) {
     }
   }
 
-  // 3. Очередь переднего плана от дальних к ближним
+  // 3. Отрисовка отсортированной очереди переднего плана от дальних к ближним
   if (!isDetachedGameOverCar) {
     const item = pushForegroundItem(FG_KIND_PLAYER_CAR, activePlayerCenterZ, 0);
     item.isParkedPlayer = false;
@@ -845,21 +766,14 @@ export function renderFrame(ctx) {
     item.carCamZ = parkedPlayerCamZ;
   }
 
-  if (_foregroundItems.length > 1) {
-    _foregroundItems.sort(compareForegroundItemsFarToNear);
-  }
-
+  if (_foregroundItems.length > 1) _foregroundItems.sort(compareForegroundItemsFarToNear);
   _hoodParticlesRendered = false;
 
   for (let i = 0; i < _foregroundItems.length; i++) {
     const item = _foregroundItems[i];
     switch (item.kind) {
       case FG_KIND_PLAYER_CAR:
-        renderPlayerCar(
-          ctx,
-          item.isParkedPlayer ? item.carCamZ : null,
-          item.isParkedPlayer ? null : renderHoodParticlesLayer
-        );
+        renderPlayerCar(ctx, item.isParkedPlayer ? item.carCamZ : null, item.isParkedPlayer ? null : renderHoodParticlesLayer);
         break;
       case FG_KIND_TRAFFIC_CAR:
         renderTrafficCar(ctx, item.car, item.carCamZ);
@@ -883,21 +797,10 @@ export function renderFrame(ctx) {
     }
   }
 
-  // 4. Экранный слой внешних частиц, остаточные блики и линии скорости
+  // 4. Внешние частицы, периферийные штрихи скорости и HUD
   renderParticles(ctx, _hoodParticlesRendered ? 'foreground' : 'all');
-  if (profile.enableAnamorphic) {
-    flushAnamorphicFlares(ctx);
-  }
   renderSpeedLines(ctx);
-
-  if (hasRollTransform) {
-    ctx.restore();
-  }
-
-  // 5. Приборная панель и интерфейс поверх 3D-сцены
+  if (hasRollTransform) ctx.restore();
   renderHUD(ctx);
-
-  if (scaleX !== 1 || scaleY !== 1) {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-  }
+  if (scaleX !== 1 || scaleY !== 1) ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
